@@ -1,6 +1,12 @@
 /**
- * 页面控制器：上传解析 → 特征识别 → 参数预填 → 核价 → 渲染（明细/工序/路线/批量/假设）
+ * 多零件页面控制器（v3）
+ *   上传解析 → 按文件名归组（3D + 2D）→ 逐零件特征识别 → 参数合并（全局手动覆盖 + 零件图纸自动识别）
+ *   → 批量核价（总览 + 逐零件明细）
  * 全部在浏览器本地完成，不上传任何文件。
+ *
+ * 关键约定（与 src/core/* 的真实导出对齐）：
+ *   analyzePart({ model, dxf, drawing, fileName })  model = { meshes:[{positions,indices,name}], faceCount }
+ *   quoteWithRoutes({ features, input, rates, market, preferredRoute })  → computeQuote 结果 + { routes, chosenRoute, autoRoute, table }
  */
 import { MATERIALS, findMaterialByName, priceWithMarket } from '../core/materials.js';
 import {
@@ -23,23 +29,34 @@ const num = (n, d = 2) => (Number.isFinite(Number(n)) ? Number(n).toLocaleString
 const int = (n) => (Number.isFinite(Number(n)) ? Math.round(Number(n)).toLocaleString('zh-CN') : '—');
 const pct = (x) => (x == null || !Number.isFinite(Number(x)) ? '—' : (Number(x) >= 0 ? '+' : '') + Number(x).toFixed(2) + '%');
 const numOrNull = (v) => { if (v === '' || v == null) return null; const n = Number(v); return Number.isFinite(n) ? n : null; };
-const fmtSize = (b) => (b > 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB');
+const clampText = (s, n) => { s = String(s ?? ''); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
+
 const FIELD_LABELS = { material: '材料', roughness: '粗糙度', tolerance: '公差', qty: '数量', surface: '表面处理', heat: '热处理', thickness: '板厚', threads: '螺纹', fits: '配合', notes: '其他', hardness: '硬度' };
 const LS_RATES = 'cnc-quote.rates.v1';
 const CAD_EXT = { step: 'step', stp: 'step', iges: 'iges', igs: 'iges', brep: 'brep' };
+const MESH_EXT = ['stl', 'obj', '3mf'];
+const DEFAULT_MATERIAL = '45#钢';
+const QTY_LIST = [1, 10, 50, 100, 500];
+const TABS = [
+  ['breakdown', '成本明细'],
+  ['ops', '工序列表'],
+  ['routes', '工艺路线对比'],
+  ['table', '批量价格'],
+  ['assume', '假设与待确认'],
+];
 
+/* ================= 状态 ================= */
 const state = {
-  files: [],
-  model: null, dxf: null, drawing: null,
-  features: null,
+  files: [],          // 有效文件：{ id, name, size, kind, ext, status, error, model, dxf, drawing, info, ms, partId }
+  badFiles: [],       // 不支持的文件（不进入零件分组）
+  parts: [],          // 零件：{ id, key, name, files:[], model, dxf, drawing, features, result, quoteError, routeChoice }
+  activeId: null,     // null = 全部总览
+  tab: 'breakdown',
   rates: loadRates(),
   market: null,
-  routeChoice: null,
-  tab: 'breakdown',
-  result: null,
-  edited: new Set(),
   busy: 0,
   uid: 0,
+  partUid: 0,
   toastTimer: 0,
 };
 
@@ -60,25 +77,56 @@ function persistRates() {
   try { localStorage.setItem(LS_RATES, JSON.stringify(state.rates)); } catch { /* 隐私模式等 */ }
 }
 
-/* ================= 初始化下拉与事件 ================= */
+/* ================= 文件归组（文件名主名） ================= */
+const GROUP_TAG = /(?:[\s._\-]*(?:3d|2d|drawing|draw|dwg|图纸|工程图|模型|展开图|展开|print|model))+$/i;
+
+function stripExt(name) { return String(name || '').replace(/\.[^.\\/]+$/, ''); }
+function stripGroupTags(base) {
+  let b = String(base || '').trim();
+  for (let i = 0; i < 4; i++) {
+    const n = b.replace(GROUP_TAG, '').trim();
+    if (n && n !== b) b = n; else break;
+  }
+  return b;
+}
+function groupKeyOf(name) {
+  const base = stripExt(name);
+  const key = (stripGroupTags(base) || base).toLowerCase().replace(/\s+/g, ' ').trim();
+  return key || String(name || '').toLowerCase();
+}
+function partDisplayName(name) { return stripGroupTags(stripExt(name)) || stripExt(name) || String(name || '未命名零件'); }
+
+function kindOfExt(ext) {
+  if (CAD_EXT[ext]) return 'cad';
+  if (MESH_EXT.includes(ext)) return 'mesh';
+  if (ext === 'dxf') return 'dxf';
+  if (ext === 'pdf') return 'pdf';
+  return null;
+}
+
+/* ================= 初始化控件 ================= */
+let EMPTY_TIPS_HTML = '';
 function initControls() {
-  // 材料（按分组）
+  // 材料（自动 + 分组）
   const groups = new Map();
   for (const [name, m] of Object.entries(MATERIALS)) {
     if (!groups.has(m.group)) groups.set(m.group, []);
     groups.get(m.group).push(name);
   }
-  $('in-material').innerHTML = [...groups.entries()].map(([g, names]) =>
-    `<optgroup label="${esc(g)}">${names.map((n) => `<option value="${esc(n)}">${esc(n)}（基准 ${MATERIALS[n].price} 元/kg）</option>`).join('')}</optgroup>`
-  ).join('');
-  $('in-material').value = '45#钢';
+  $('in-material').innerHTML = [
+    `<option value="">自动（按各零件图纸识别，未标注用 ${esc(DEFAULT_MATERIAL)}）</option>`,
+    ...[...groups.entries()].map(([g, names]) =>
+      `<optgroup label="${esc(g)}">${names.map((n) => `<option value="${esc(n)}">${esc(n)}（基准 ${MATERIALS[n].price} 元/kg）</option>`).join('')}</optgroup>`
+    ),
+  ].join('');
+  $('in-material').value = '';
 
-  $('in-tolerance').innerHTML = TOL_LIST.map((t) => `<option value="${t}">${t}</option>`).join('');
-  $('in-tolerance').value = 'IT9';
-  $('in-roughness').innerHTML = RA_LIST.map((t) => `<option value="${t}">${t}</option>`).join('');
-  $('in-roughness').value = 'Ra3.2';
-  $('in-heat').innerHTML = HEAT_LIST.map((t) => `<option value="${t}">${t}</option>`).join('');
-  $('in-heat').value = '无';
+  $('in-tolerance').innerHTML = ['<option value="">自动（按图纸 / 默认 IT9）</option>', ...TOL_LIST.map((t) => `<option value="${t}">${t}</option>`)].join('');
+  $('in-tolerance').value = '';
+  $('in-roughness').innerHTML = ['<option value="">自动（按图纸 / 默认 Ra3.2）</option>', ...RA_LIST.map((t) => `<option value="${t}">${t}</option>`)].join('');
+  $('in-roughness').value = '';
+  $('in-heat').innerHTML = ['<option value="">自动（按图纸 / 无）</option>', ...HEAT_LIST.map((t) => `<option value="${t}">${t}</option>`)].join('');
+  $('in-heat').value = '';
 
   $('in-surface').innerHTML = SURFACE_LIST.slice(1).map((s) =>
     `<label class="chip-check"><input type="checkbox" value="${esc(s)}"><span>${esc(s)}</span></label>`
@@ -88,26 +136,26 @@ function initControls() {
 }
 
 function updateMaterialHint() {
-  const mat = $('in-material').value;
+  const name = $('in-material').value || DEFAULT_MATERIAL;
   try {
-    const auto = priceWithMarket(mat, state.market, null);
+    const auto = priceWithMarket(name, state.market, null);
     $('in-manual-price').placeholder = '自动 ' + num(auto.price, 2) + ' 元/kg';
   } catch { $('in-manual-price').placeholder = '自动'; }
 }
 
-/* ================= 输入采集 ================= */
-function collectInput() {
-  const surface = [...document.querySelectorAll('#in-surface input:checked')].map((x) => x.value);
+/* ================= 读取左侧全局参数（手动覆盖；空 = 自动） ================= */
+function readGlobals() {
   return {
-    material: $('in-material').value,
+    material: $('in-material').value || null,
     manualMaterialPrice: numOrNull($('in-manual-price').value),
     qty: Math.max(1, Math.floor(Number($('in-qty').value) || 1)),
-    mode: $('in-mode').value,
-    tolerance: $('in-tolerance').value,
-    roughness: $('in-roughness').value,
-    heat: $('in-heat').value,
+    qtyAuto: $('in-qty-auto').checked,
+    mode: $('in-mode').value || 'auto',
+    tolerance: $('in-tolerance').value || null,
+    roughness: $('in-roughness').value || null,
+    heat: $('in-heat').value || null,
     includeTax: $('in-tax').value !== '0',
-    surface,
+    surface: [...document.querySelectorAll('#in-surface input:checked')].map((x) => x.value),
     blankMarginMM: numOrNull($('in-margin').value),
     thicknessOverride: numOrNull($('in-thickness').value),
     bendsOverride: numOrNull($('in-bends').value),
@@ -119,28 +167,100 @@ function collectInput() {
     weldLength: numOrNull($('in-weldlen').value) || 0,
     weldPoints: numOrNull($('in-weldpts').value) || 0,
     assemblyMin: numOrNull($('in-assembly').value) || 0,
-    qtyList: [1, 10, 50, 100, 500],
+  };
+}
+
+function suggestSurfaces(s) {
+  const list = Array.isArray(s) ? s : (s ? [s] : []);
+  const out = [];
+  for (const box of SURFACE_LIST.slice(1)) {
+    const hit = list.some((x) => {
+      const t = String(x || '');
+      if (!t) return false;
+      return t === box || t.includes(box.slice(0, 2)) || box.includes(t.slice(0, 2));
+    });
+    if (hit) out.push(box);
+  }
+  return out;
+}
+
+/** 每个零件：全局手动覆盖 > 图纸识别建议 > 默认值 */
+function buildPartInput(part, g) {
+  const f = part.features || {};
+  const s = f.suggest || {};
+
+  let material = g.material;
+  if (!material) {
+    const nm = s.material ? findMaterialByName(String(s.material)) : null;
+    material = (nm && MATERIALS[nm]) ? nm : DEFAULT_MATERIAL;
+  }
+  let tolerance = g.tolerance || ((s.tolerance && TOL_LIST.includes(s.tolerance)) ? s.tolerance : 'IT9');
+  let roughness = g.roughness || ((s.roughness && RA_LIST.includes(s.roughness)) ? s.roughness : 'Ra3.2');
+  let heat = g.heat;
+  if (!heat) {
+    const hv = Array.isArray(s.heat) ? s.heat : (s.heat ? [s.heat] : []);
+    heat = hv.find((x) => HEAT_LIST.includes(x) && x !== '无') || '无';
+  }
+  let surface = g.surface;
+  if (!surface.length) surface = suggestSurfaces(s.surface);
+
+  let qty = g.qty;
+  const sq = Number(s.qty);
+  if (g.qtyAuto && Number.isFinite(sq) && sq >= 1) qty = Math.floor(sq);
+
+  return {
+    material,
+    manualMaterialPrice: g.manualMaterialPrice,
+    qty,
+    mode: g.mode,
+    tolerance,
+    roughness,
+    heat,
+    includeTax: g.includeTax,
+    surface,
+    blankMarginMM: g.blankMarginMM,
+    thicknessOverride: g.thicknessOverride,
+    bendsOverride: g.bendsOverride,
+    tapCount: g.tapCount,
+    holeCountOverride: g.holeCountOverride,
+    drillHoleCount: g.drillHoleCount,
+    rivetCount: g.rivetCount,
+    weldType: g.weldType,
+    weldLength: g.weldLength,
+    weldPoints: g.weldPoints,
+    assemblyMin: g.assemblyMin,
+    qtyList: QTY_LIST,
   };
 }
 
 /* ================= 计算 ================= */
-function recalc() {
-  const f = state.features;
-  if (!f || (!f.has3d && !f.hasDxf)) { state.result = null; renderResult(); return; }
+function recalcPart(part, g) {
+  const f = part.features;
+  if (!f || (!f.has3d && !f.hasDxf)) { part.result = null; part.quoteError = null; return; }
   try {
-    const input = collectInput();
-    state.result = quoteWithRoutes({
-      features: f, input, rates: state.rates, market: state.market, preferredRoute: state.routeChoice,
+    const input = buildPartInput(part, g || readGlobals());
+    part.result = quoteWithRoutes({
+      features: f, input, rates: state.rates, market: state.market, preferredRoute: part.routeChoice,
     });
+    if (part.routeChoice && part.result.routes && !part.result.routes.some((x) => x.key === part.routeChoice)) {
+      part.routeChoice = null;
+    }
+    part.quoteError = null;
   } catch (e) {
     console.error(e);
-    state.result = null;
-    showToast('计算失败：' + (e && e.message ? e.message : e), 'error');
+    part.result = null;
+    part.quoteError = String((e && e.message) || e);
   }
-  renderResult();
 }
+
+function recalcAll(render = true) {
+  const g = readGlobals();
+  for (const p of state.parts) recalcPart(p, g);
+  if (render) { renderResult(); renderPartList(); updateAutoHints(); }
+}
+
 let recalcTimer = 0;
-function scheduleRecalc() { clearTimeout(recalcTimer); recalcTimer = setTimeout(recalc, 180); }
+function scheduleRecalc() { clearTimeout(recalcTimer); recalcTimer = setTimeout(() => recalcAll(true), 180); }
 
 /* ================= 文件解析 ================= */
 function decodeText(buf) {
@@ -155,27 +275,53 @@ function normalizeModel(m) {
   return { meshes: (m && m.meshes) || [], faceCount: (m && m.faceCount) || 0 };
 }
 
+function createPart(key, name) {
+  return {
+    id: ++state.partUid,
+    key,
+    name: partDisplayName(name),
+    files: [],
+    model: null, dxf: null, drawing: null,
+    features: null, result: null, quoteError: null,
+    routeChoice: null,
+  };
+}
+function partById(id) { return state.parts.find((p) => p.id === id) || null; }
+function activePart() { return state.activeId == null ? null : partById(state.activeId); }
+
 async function handleFiles(fileList) {
   const files = Array.from(fileList || []);
   if (!files.length) return;
   for (const file of files) {
     const ext = (file.name.split('.').pop() || '').toLowerCase();
-    let kind = null;
-    if (CAD_EXT[ext]) kind = 'cad';
-    else if (['stl', 'obj', '3mf'].includes(ext)) kind = 'mesh';
-    else if (ext === 'dxf') kind = 'dxf';
-    else if (ext === 'pdf') kind = 'pdf';
+    const kind = kindOfExt(ext);
+    if (!kind) {
+      if (!state.badFiles.some((b) => b.name === file.name)) {
+        state.badFiles.push({ id: ++state.uid, name: file.name, size: file.size, ext, error: `不支持的文件类型（.${ext || '?'}）` });
+        renderInvalidFiles();
+      }
+      continue;
+    }
+    const key = groupKeyOf(file.name);
+    let part = state.parts.find((p) => p.key === key);
+    // 同一个零件重复上传同名同大小文件：忽略，避免重复解析/重复计数
+    if (part && part.files.some((x) => x.name === file.name && x.size === file.size)) {
+      showToast(`已忽略重复文件：${file.name}`);
+      continue;
+    }
+    if (!part) {
+      part = createPart(key, file.name);
+      state.parts.push(part);
+    }
     const item = {
-      id: ++state.uid, name: file.name, size: file.size, kind, ext,
+      id: ++state.uid, partId: part.id, name: file.name, size: file.size, kind, ext,
       status: 'parsing', error: null, model: null, dxf: null, drawing: null, info: '', ms: 0,
     };
     state.files.push(item);
-    if (!kind) {
-      item.status = 'error'; item.error = `不支持的文件类型（.${ext}）`;
-      renderFileList(); updateParseStatus(); continue;
-    }
+    part.files.push(item);
+
     state.busy++;
-    renderFileList(); updateParseStatus();
+    renderPartList(); updateParseStatus();
     try {
       const buf = await file.arrayBuffer();
       const t0 = performance.now();
@@ -190,6 +336,8 @@ async function handleFiles(fileList) {
         item.info = `${item.model.meshes.length} 网格`;
       } else if (kind === 'dxf') {
         item.dxf = parseDXF(decodeText(buf));
+        const texts = (item.dxf.texts || []).map((t) => t.text).join('\n');
+        if (texts.trim()) item.drawing = extractDrawingInfo(texts);
         item.info = `圆 ${item.dxf.circles.length} · 折线 ${item.dxf.polylines.length} · 文字 ${item.dxf.texts.length}`;
       } else if (kind === 'pdf') {
         const text = await extractPdfText(buf);
@@ -206,132 +354,296 @@ async function handleFiles(fileList) {
     } finally {
       state.busy--;
     }
-    renderFileList(); updateParseStatus();
-    deriveGeometry();
-    applySuggestFromFeatures();
-    recalc();
+    // 文件在解析期间被移除 / 零件被删掉：直接跳过
+    if (!state.parts.includes(part) || !part.files.includes(item)) { renderPartList(); updateParseStatus(); continue; }
+
+    derivePart(part);
+    recalcPart(part);
+    renderPartList(); updateParseStatus();
+    if (state.activeId == null || state.activeId === part.id) renderResult();
+    updateAutoHints();
   }
   updateParseStatus();
 }
 
-function deriveGeometry() {
-  const models = state.files.filter((f) => f.model && f.model.meshes && f.model.meshes.length).map((f) => f.model);
-  state.model = models.length ? {
+function derivePart(part) {
+  const models = part.files.filter((f) => f.model && f.model.meshes && f.model.meshes.length).map((f) => f.model);
+  part.model = models.length ? {
     meshes: models.flatMap((m) => m.meshes),
     faceCount: models.reduce((s, m) => s + (m.faceCount || 0), 0),
   } : null;
-  const dxfFile = [...state.files].reverse().find((f) => f.dxf);
-  state.dxf = dxfFile ? dxfFile.dxf : null;
-  const drawFile = [...state.files].reverse().find((f) => f.drawing);
-  state.drawing = drawFile ? drawFile.drawing : null;
-  const modelFile = state.files.find((f) => f.model);
-  const fileName = dxfFile ? dxfFile.name : modelFile ? modelFile.name : (drawFile ? drawFile.name : '');
-  state.features = analyzePart({ model: state.model, dxf: state.dxf, drawing: state.drawing, fileName });
-  state.routeChoice = null;
+
+  const dxfFile = [...part.files].reverse().find((f) => f.dxf);
+  part.dxf = dxfFile ? dxfFile.dxf : null;
+
+  // 图纸文字：优先取 matches 最多的（PDF / DXF 文字）
+  const drawFiles = part.files.filter((f) => f.drawing && f.drawing.matches && f.drawing.matches.length);
+  drawFiles.sort((a, b) => (b.drawing.matches.length - a.drawing.matches.length) || (a.kind === 'pdf' ? -1 : 1));
+  part.drawing = drawFiles.length ? drawFiles[0].drawing : null;
+
+  const primary = part.files.find((f) => f.model) || dxfFile || drawFiles[0] || part.files[0];
+  part.features = analyzePart({
+    model: part.model, dxf: part.dxf, drawing: part.drawing,
+    fileName: primary ? primary.name : part.name,
+  });
+  part.error = null;
 }
 
-function applySuggestFromFeatures() {
-  const f = state.features;
-  if (!f) return;
-  const s = f.suggest || {};
-  const ed = (id) => state.edited.has(id);
+/* ================= 左侧：零件清单 / 无效文件 / 解析状态 ================= */
+function fileKindTag(f) {
+  if (f.kind === 'cad' || f.kind === 'mesh') return ['3D', 'k-3d'];
+  if (f.kind === 'dxf') return ['DXF', 'k-dxf'];
+  if (f.kind === 'pdf') return ['PDF', 'k-pdf'];
+  return ['—', ''];
+}
+function fileStatusText(f) {
+  if (f.status === 'parsing') return '<span class="spin"></span> 解析中…';
+  if (f.status === 'error') return esc(clampText(f.error || '解析失败', 60));
+  return esc(clampText(f.info || '已解析', 48));
+}
 
-  if (s.material && !ed('in-material')) {
-    const std = findMaterialByName(String(s.material));
-    if (std && MATERIALS[std]) $('in-material').value = std;
-  }
-  if (s.roughness && !ed('in-roughness') && RA_LIST.includes(s.roughness)) $('in-roughness').value = s.roughness;
-  if (s.tolerance && !ed('in-tolerance') && TOL_LIST.includes(s.tolerance)) $('in-tolerance').value = s.tolerance;
-  if (s.qty && !ed('in-qty')) $('in-qty').value = Math.max(1, Number(s.qty) || 1);
-  if (!ed('in-heat')) {
-    const hv = Array.isArray(s.heat) ? s.heat : (s.heat ? [s.heat] : []);
-    const h = hv.find((x) => HEAT_LIST.includes(x));
-    if (h && h !== '无') $('in-heat').value = h;
-  }
-  if (!ed('in-surface') && Array.isArray(s.surface) && s.surface.length) {
-    const boxes = [...document.querySelectorAll('#in-surface input')];
-    for (const b of boxes) {
-      if (s.surface.some((x) => String(x).includes(b.value.slice(0, 2)))) b.checked = true;
+function renderPartList() {
+  const sec = $('part-section'), box = $('part-list');
+  $('part-count').textContent = `${state.parts.length} 个零件`;
+  if (!state.parts.length) { sec.hidden = true; box.innerHTML = ''; return; }
+  sec.hidden = false;
+  box.innerHTML = state.parts.map((p, i) => {
+    const [kt, kc] = ['', ''];
+    const rows = p.files.map((f) => {
+      const [tag, kls] = fileKindTag(f);
+      return `<div class="pf-row ${f.status === 'ok' ? 'ok' : f.status === 'error' ? 'error' : ''}">
+        <span class="pf-kind ${kls}">${tag}</span>
+        <span class="pf-name">${esc(f.name)}</span>
+        <span class="pf-msg">${fileStatusText(f)}</span>
+        <button class="icon-btn pf-del" type="button" data-del-file="${f.id}" title="移除该文件" aria-label="移除文件 ${esc(f.name)}">✕</button>
+      </div>`;
+    }).join('');
+
+    const tags = [];
+    if (p.result) {
+      const r = p.result;
+      tags.push(`<span class="mini-tag tag-ok">¥${num(r.price.unit)} /件</span>`);
+      tags.push(`<span class="mini-tag">${r.mode === 'sheet' ? '钣金' : '机加工'} · ${int(r.qty)} 件</span>`);
+      tags.push(`<span class="mini-tag">${esc(r.material.name)}</span>`);
+      tags.push(`<span class="mini-tag">置信 ${Math.round(r.price.confidence * 100)}%</span>`);
+      if ((r.gaps || []).length) tags.push(`<span class="mini-tag tag-warn">待确认 ${r.gaps.length}</span>`);
+    } else if (p.quoteError) {
+      tags.push(`<span class="mini-tag tag-err">计算失败</span>`);
+    } else if (p.files.some((f) => f.status === 'parsing')) {
+      tags.push('<span class="mini-tag">解析中…</span>');
+    } else if (p.features && (p.features.has3d || p.features.hasDxf)) {
+      tags.push('<span class="mini-tag tag-warn">待计算</span>');
+    } else {
+      tags.push('<span class="mini-tag tag-warn">无可用模型/图纸</span>');
     }
-  }
-  if (!ed('in-mode')) {
-    $('in-mode').value = f.mode === 'sheet' ? 'sheet' : f.mode === 'cnc' ? 'cnc' : 'auto';
-  }
-  $('in-thickness').placeholder = f.sheet && f.sheet.thickness ? `自动 ${f.sheet.thickness}` : '自动';
-  $('in-bends').placeholder = f.sheet ? `自动 ${f.sheet.bendCount || 0}` : '自动';
-  $('in-taps').placeholder = `自动 ${f.tapCount || 0}`;
-  $('in-holecount').placeholder = `自动 ${f.holeCount || 0}`;
-  $('in-margin').placeholder = `自动 ${state.rates.cnc.blankMarginMM}`;
-  updateMaterialHint();
+
+    return `<div class="part-card ${state.activeId === p.id ? 'active' : ''}" data-part-id="${p.id}" role="button" tabindex="0" aria-label="查看零件 ${esc(p.name)} 的报价">
+      <div class="pc-top">
+        <span class="pc-idx">${i + 1}</span>
+        <span class="pc-name" title="${esc(p.name)}">${esc(p.name)}</span>
+        <button class="icon-btn pc-rename" type="button" data-rename-part="${p.id}" title="重命名 / 合并到其他零件" aria-label="重命名零件 ${esc(p.name)}">✎</button>
+      </div>
+      <div class="pc-files">${rows}</div>
+      <div class="pc-meta">${tags.join('')}</div>
+    </div>`;
+  }).join('');
 }
 
-function renderFileList() {
-  const ul = $('file-list');
-  ul.innerHTML = state.files.map((f) => {
-    const icon = f.kind === 'cad' || f.kind === 'mesh' ? '🧊' : f.kind === 'dxf' ? '📐' : f.kind === 'pdf' ? '📄' : '❓';
-    const stat = f.status === 'parsing' ? '<span class="fs fs-run">解析中…</span>'
-      : f.status === 'ok' ? `<span class="fs fs-ok">✓ ${esc(f.info || '完成')}</span>`
-      : `<span class="fs fs-err">✕ ${esc(f.error || '失败')}</span>`;
-    return `<li class="file-item ${f.status}">
-      <span class="fi-icon">${icon}</span>
-      <span class="fi-name" title="${esc(f.name)}">${esc(f.name)}</span>
-      <span class="fi-meta">${fmtSize(f.size)}${f.ms ? ' · ' + f.ms + ' ms' : ''}</span>
-      ${stat}
-      <button class="fi-del" data-del="${f.id}" title="移除" type="button" aria-label="移除 ${esc(f.name)}">×</button>
-    </li>`;
-  }).join('');
+function renderInvalidFiles() {
+  const box = $('invalid-files');
+  if (!state.badFiles.length) { box.hidden = true; box.innerHTML = ''; return; }
+  box.hidden = false;
+  box.innerHTML = state.badFiles.map((b) =>
+    `<div class="inv-row"><span class="inv-name">${esc(b.name)} — ${esc(b.error)}</span>
+      <button class="icon-btn" type="button" data-del-bad="${b.id}" title="移除" aria-label="移除 ${esc(b.name)}">✕</button></div>`
+  ).join('');
 }
 
 function updateParseStatus() {
   const el = $('parse-status');
-  let html = '';
-  if (state.busy > 0) {
-    html += `<div class="ps-line ps-busy"><span class="spin"></span>解析中…（首次解析 STEP/IGES 需加载 CAD 内核约 7.6 MB）</div>`;
+  const lines = [];
+  if (state.busy > 0) lines.push(`<div class="ps-line ps-busy"><span class="spin"></span> 正在解析 ${state.busy} 个文件…</div>`);
+  const errs = state.files.filter((f) => f.status === 'error');
+  for (const f of errs) lines.push(`<div class="ps-line ps-err">${esc(f.name)}：${esc(f.error || '解析失败')}</div>`);
+  if (state.busy === 0 && state.parts.length) {
+    const dead = state.parts.filter((p) => !p.features || (!p.features.has3d && !p.features.hasDxf));
+    if (dead.length) lines.push(`<div class="ps-line">${dead.length} 个零件暂无可解析的 3D 模型或 DXF 展开图，无法核价（见右侧零件列表）。</div>`);
   }
-  for (const e of state.files.filter((x) => x.status === 'error')) {
-    html += `<div class="ps-line ps-err">${esc(e.name)}：${esc(e.error)}</div>`;
+  el.innerHTML = lines.join('');
+
+  // 空状态提示中的“解析中”
+  if (!state.parts.length) {
+    const tips = $('empty-tips');
+    if (tips) {
+      tips.innerHTML = (state.busy > 0 ? `<li class="ps-busy"><span class="spin"></span> 正在解析 ${state.busy} 个文件…</li>` : '') + EMPTY_TIPS_HTML;
+    }
   }
-  const f = state.features;
-  if (state.files.length && state.busy === 0 && f) {
-    const ok = state.files.filter((x) => x.status === 'ok').length;
-    const bits = [];
-    if (f.has3d) bits.push(`3D ${int(f.triCount)} 三角面`);
-    if (f.hasDxf) bits.push('DXF');
-    if (f.drawing) bits.push(`图纸 ${(f.drawing.matches || []).length} 项`);
-    html += `<div class="ps-line">已解析 ${ok} 个文件${bits.length ? '：' + bits.join(' · ') : ''}</div>`;
-  }
-  el.innerHTML = html;
 }
 
-/* ================= 结果渲染 ================= */
-const TABS = [
-  ['breakdown', '成本明细'],
-  ['ops', '工序列表'],
-  ['routes', '工艺路线对比'],
-  ['table', '批量价格'],
-  ['assume', '假设与待确认'],
-];
+/* ================= 右侧：切换条 / 总览 / 明细 ================= */
+function routeName(r) {
+  if (!r) return '—';
+  const x = (r.routes || []).find((y) => y.key === r.chosenRoute);
+  return (x && x.name) || r.chosenRoute || '—';
+}
 
 function renderResult() {
-  const f = state.features;
   const empty = $('empty-state'), body = $('result-body');
-  if (!f || (!f.has3d && !f.hasDxf)) {
-    body.hidden = true;
-    empty.hidden = false;
-    if (f && f.drawing && (f.drawing.matches || []).length) {
-      empty.querySelector('.empty-tips').innerHTML =
-        `<li class="ps-busy">已从 PDF/图纸识别到参数（见下方），请再上传 3D 模型（STEP/STL…）或 DXF 展开图以计算几何相关成本。</li>` +
-        f.drawing.matches.map((m) => `<li><b>${esc(FIELD_LABELS[m.field] || m.field)}</b>：${esc(m.value)}</li>`).join('');
-    }
+  if (!state.parts.length) {
+    if (state.activeId != null) state.activeId = null;
+    empty.hidden = false; body.hidden = true; body.innerHTML = '';
+    updateParseStatus();
     return;
   }
-  empty.hidden = true;
-  body.hidden = false;
-  const r = state.result;
-  if (!r) { body.innerHTML = `<div class="warn-box">计算失败，请检查左侧参数。</div>`; return; }
-  body.innerHTML = renderSummary(r, f) + renderTabsHtml(r) + renderPanels(r, f);
+  if (state.activeId != null && !partById(state.activeId)) state.activeId = null;
+  empty.hidden = true; body.hidden = false;
+  body.innerHTML = renderSwitchBar()
+    + (state.activeId == null ? renderOverview() : renderPartDetail(partById(state.activeId)));
+  updateAutoHints();
 }
 
+function renderSwitchBar() {
+  const pills = [`<button type="button" class="view-pill ${state.activeId == null ? 'active' : ''}" data-view="overview" aria-pressed="${state.activeId == null}">全部总览 <span class="vc">${state.parts.length}</span></button>`];
+  state.parts.forEach((p, i) => {
+    const v = p.result ? `¥${num(p.result.price.unit)}` : '—';
+    pills.push(`<button type="button" class="view-pill ${state.activeId === p.id ? 'active' : ''}" data-part-id="${p.id}" title="${esc(p.name)}" aria-pressed="${state.activeId === p.id}">${i + 1}. ${esc(p.name)} <span class="vc">${v}</span></button>`);
+  });
+  return `<div class="switch-bar" role="group" aria-label="零件切换">${pills.join('')}</div>`;
+}
+
+function partBlockedReason(p) {
+  if (p.files.some((f) => f.status === 'parsing')) return '解析中';
+  if (p.quoteError) return `计算失败：${p.quoteError}`;
+  const errs = p.files.filter((f) => f.status === 'error');
+  if (errs.length && (!p.features || (!p.features.has3d && !p.features.hasDxf))) return `文件解析失败：${errs.map((e) => e.name).join('、')}`;
+  if (!p.features || (!p.features.has3d && !p.features.hasDxf)) return '缺少可解析的 3D 模型或 DXF 展开图';
+  return '';
+}
+
+function renderOverview() {
+  const priced = state.parts.filter((p) => p.result);
+  const anyTax = priced.length ? priced[0].result.price.includeTax : true;
+  const totalAll = priced.reduce((s, p) => s + p.result.price.total, 0);
+  const totalExcl = priced.reduce((s, p) => s + p.result.price.totalExclTax, 0);
+  const totalQty = priced.reduce((s, p) => s + p.result.qty, 0);
+  const minConf = priced.length ? Math.min(...priced.map((p) => p.result.price.confidence)) : 0;
+  const gapTotal = priced.reduce((s, p) => s + (p.result.gaps || []).length, 0);
+
+  const rows = state.parts.map((p, i) => {
+    const r = p.result, f = p.features;
+    const filesLine = `<div class="ov-files">${p.files.map((x) => esc(x.name)).join('、')}</div>`;
+    if (r) {
+      const gapN = (r.gaps || []).length;
+      return `<tr data-part-id="${p.id}" tabindex="0" aria-label="查看零件 ${esc(p.name)} 的明细">
+        <td class="num">${i + 1}</td>
+        <td><div class="ov-name">${esc(p.name)}</div>${filesLine}</td>
+        <td>${r.mode === 'sheet' ? '钣金' : '机加工'}</td>
+        <td>${esc(r.material.name)}</td>
+        <td class="num">${int(r.qty)}</td>
+        <td class="num"><b>¥${num(r.price.unit)}</b><div class="ov-files">未税 ¥${num(r.price.unitExclTax)}</div></td>
+        <td class="num"><b>¥${num(r.price.total)}</b><div class="ov-files">整单未税 ¥${num(r.price.totalExclTax)}</div></td>
+        <td class="num">${Math.round(r.price.confidence * 100)}%${gapN ? `<div class="ov-files">待确认 ${gapN} 项</div>` : ''}</td>
+        <td><button type="button" class="link-btn" data-part-id="${p.id}">查看明细 →</button></td>
+      </tr>`;
+    }
+    const why = partBlockedReason(p);
+    const st = why === '解析中' ? 'st-mute' : 'st-warn';
+    const geo = f && (f.has3d || f.hasDxf) ? (f.has3d ? '含 3D 模型' : '仅 2D 图纸') : '—';
+    return `<tr data-part-id="${p.id}" tabindex="0" aria-label="查看零件 ${esc(p.name)} 的详情">
+      <td class="num">${i + 1}</td>
+      <td><div class="ov-name">${esc(p.name)}</div>${filesLine}</td>
+      <td>${geo === '—' ? '—' : geo}</td>
+      <td>—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td>
+      <td class="num"><span class="st ${st}">${esc(why || '无法核价')}</span></td>
+      <td><button type="button" class="link-btn" data-part-id="${p.id}">查看 →</button></td>
+    </tr>`;
+  }).join('');
+
+  return `<div class="ov-head">
+      <h3>全部零件核价总览 <small>共 ${state.parts.length} 个零件 · ${priced.length} 个已核价${state.busy ? ` · 解析中 ${state.busy} 个文件` : ''}</small></h3>
+    </div>
+    <div class="tbl-wrap"><table class="tbl ov-tbl">
+      <thead><tr>
+        <th class="num" style="width:36px">#</th>
+        <th>零件 / 文件</th><th style="width:74px">类型</th><th style="width:92px">材料</th>
+        <th class="num" style="width:68px">数量</th>
+        <th class="num" style="width:126px">单件（${anyTax ? '含税' : '未税'}）</th>
+        <th class="num" style="width:120px">整单（${anyTax ? '含税' : '未税'}）</th>
+        <th class="num" style="width:96px">置信度</th><th style="width:96px"></th>
+      </tr></thead>
+      <tbody>${rows}</tbody>
+      ${priced.length ? `<tfoot><tr>
+        <td colspan="4" class="num">合计（${priced.length} 个可核价零件）</td>
+        <td class="num">${int(totalQty)}</td>
+        <td class="num">—</td>
+        <td class="num"><b>¥${num(totalAll)}</b>${totalExcl !== totalAll ? `<div class="ov-files">未税合计 ¥${num(totalExcl)}</div>` : ''}</td>
+        <td class="num">最低 ${Math.round(minConf * 100)}%${gapTotal ? ` · 待确认 ${gapTotal}` : ''}</td>
+        <td></td>
+      </tr></tfoot>` : ''}
+    </table></div>
+    <div class="ov-actions">
+      <button type="button" class="btn primary small" id="btn-export-summary" ${priced.length ? '' : 'disabled'}>导出汇总 CSV</button>
+      <button type="button" class="btn ghost small" id="btn-print-all" ${priced.length ? '' : 'disabled'}>打印批量汇总单</button>
+      <span class="tiny">点击任意行或切换条进入该零件的成本明细、工序列表、工艺路线对比与批量价格；项目 1~N 与左侧「零件清单」一一对应。</span>
+    </div>`;
+}
+
+function detailSub(part) {
+  const f = part.features, r = part.result;
+  const bits = [`${part.files.length} 个文件`];
+  if (f && (f.has3d || f.hasDxf)) bits.push(f.has3d ? '含 3D 模型' : '仅 2D 图纸');
+  if (r) bits.push(`${r.mode === 'sheet' ? '钣金' : '机加工'} · ${routeName(r)} · ${int(r.qty)} 件`);
+  else if (part.files.some((x) => x.status === 'parsing')) bits.push('解析中…');
+  else bits.push('暂无法核价');
+  return bits.join(' · ');
+}
+
+function fileTagHTML(f) {
+  const dot = f.status === 'ok' ? 'ok' : f.status === 'error' ? 'error' : 'parsing';
+  const tail = f.status === 'ok' ? (f.info ? ' · ' + f.info : '') : f.status === 'error' ? ' · ' + (f.error || '解析失败') : ' · 解析中…';
+  return `<span class="filetag" title="${esc(f.name)}${tail ? ' ' + esc(tail) : ''}"><i class="ft-dot ${dot}"></i><span>${esc(f.name)}${esc(tail)}</span></span>`;
+}
+
+function renderPartDetail(part) {
+  const idx = state.parts.indexOf(part);
+  const head = `<div class="detail-head">
+    <div class="dh-main">
+      <div class="dh-title">${idx + 1}. ${esc(part.name)}</div>
+      <div class="dh-sub">${esc(detailSub(part))}</div>
+      <div class="dh-files">${part.files.map(fileTagHTML).join('')}</div>
+    </div>
+    <div class="dh-nav">
+      ${idx > 0 ? `<button type="button" class="btn ghost small" data-part-prev="${part.id}">← 上一个零件</button>` : ''}
+      ${idx < state.parts.length - 1 ? `<button type="button" class="btn ghost small" data-part-next="${part.id}">下一个零件 →</button>` : ''}
+      <button type="button" class="btn ghost small" data-view="overview">全部总览</button>
+      ${part.result ? `
+        <button type="button" class="btn ghost small" data-print-part="${part.id}">打印本零件</button>
+        <button type="button" class="btn ghost small" data-export-part="${part.id}">导出明细 CSV</button>` : ''}
+      <button type="button" class="btn ghost small" data-rename-part="${part.id}">重命名 / 合并</button>
+    </div>
+  </div>`;
+
+  const r = part.result, f = part.features;
+  if (!r) return head + renderPartEmpty(part);
+  return head + renderSummary(r, f) + renderTabsHtml(r) + renderPanels(r, f, part);
+}
+
+function renderPartEmpty(part) {
+  const f = part.features;
+  const noGeom = !f || (!f.has3d && !f.hasDxf);
+  const lines = part.files.map((x) => `<div class="pm-err">${esc(x.name)}：${x.status === 'error' ? esc(x.error || '解析失败') : x.status === 'parsing' ? '仍在解析，请稍候…' : esc(x.info || '已解析，但不含可用于核价的几何/图纸')}</div>`).join('');
+  let msg;
+  if (part.quoteError) msg = '该零件计算时出现异常，请检查左侧参数，或移除异常文件后重试。';
+  else if (noGeom) msg = '这个零件目前没有可用于核价的几何或图纸：至少需要一个能解析的 3D 模型（STEP / STP / IGES / BREP / STL / OBJ / 3MF）或一份 DXF 展开图。单独的 PDF 图纸只能提取文字要求，不能生成零件几何。';
+  else msg = '暂无法生成报价。';
+  return `<div class="part-empty">
+    <div class="pe-title">该零件暂无法核价</div>
+    <div>${esc(msg)}</div>
+    ${lines}
+  </div>`;
+}
+
+/* ================= 报价摘要（单零件） ================= */
 function renderSummary(r, f) {
   const p = r.price, mat = r.material, m = r.materialDetail || {};
   const route = (r.routes || []).find((x) => x.key === r.chosenRoute) || {};
@@ -349,8 +661,8 @@ function renderSummary(r, f) {
     ? `<span class="badge b-sheet">钣金件</span>`
     : `<span class="badge b-cnc">机加工件</span>`);
   if (f.sheet && f.sheet.isSheet && r.mode === 'cnc') badges.push(`<span class="badge b-warn">几何像薄板，但按机加工算</span>`);
-  badges.push(`<span class="badge">${esc(route.name || r.chosenRoute)}</span>`);
-  if (r.chosenRoute !== r.autoRoute) badges.push(`<span class="badge b-warn">手动指定路线（自动选优：${esc(r.autoRoute)}）</span>`);
+  badges.push(`<span class="badge">${esc(route.name || r.chosenRoute || '—')}</span>`);
+  if (r.chosenRoute !== r.autoRoute) badges.push(`<span class="badge b-warn">手动指定路线（自动选优：${esc((r.routes || []).find((x) => x.key === r.autoRoute)?.name || r.autoRoute)}）</span>`);
   if (p.minApplied) badges.push(`<span class="badge b-warn">最低起订 ${int(state.rates.overhead.minOrder)} 元已生效</span>`);
   if (p.smallBatch) badges.push(`<span class="badge">小批量加价 ${Math.round(state.rates.overhead.smallBatchMarkup * 100)}%</span>`);
   if (p.discount !== 1) badges.push(`<span class="badge">批量折扣 ×${p.discount}</span>`);
@@ -378,7 +690,7 @@ function renderSummary(r, f) {
     <div class="conf">
       <div class="conf-head">置信度 <b>${confPct}%</b></div>
       <div class="conf-bar"><i style="width:${confPct}%"></i></div>
-      <div class="conf-note">${gapsN ? `待确认 <button class="link-btn" data-tab="assume">${gapsN} 项</button>` : '无待确认项'}</div>
+      <div class="conf-note">${gapsN ? `待确认 <button type="button" class="link-btn" data-tab="assume">${gapsN} 项</button>` : '无待确认项'}</div>
     </div>
   </div>
 
@@ -386,15 +698,17 @@ function renderSummary(r, f) {
     <div><label>材料</label><b>${esc(mat.name)}</b><small>${num(mat.price)} 元/kg · ${esc(mat.priceSource)}</small></div>
     <div><label>成品尺寸 / 净重</label><b>${dims} mm</b><small>约 ${num(massKg)} kg</small></div>
     <div><label>数量</label><b>${int(r.qty)} 件</b><small>${r.mode === 'sheet'
-      ? `展开 ${int(f.sheet.flatArea)} mm² · 板厚 ${f.sheet.thickness || r.params.thickness} mm`
+      ? `展开 ${int(f.sheet.flatArea)} mm² · 板厚 ${f.sheet.thickness || r.params.thickness || '?'} mm`
       : `体积 ${num(f.volume / 1000, 1)} cm³ · 表面积 ${int(f.area)} mm²`}</small></div>
     <div><label>精度要求</label><b>${esc(r.input.tolerance)} / ${esc(r.input.roughness)}</b><small>热处理：${esc(r.input.heat)}</small></div>
     <div><label>表面处理</label><b>${r.input.surface.length ? esc(r.input.surface.join('、')) : '无'}</b><small>${surfAmt > 0 ? '¥' + num(surfAmt) + ' /件' : '未计费'}</small></div>
-    <div><label>识别特征</label><b>${featBits.join(' · ')}</b><small>${r.mode === 'sheet' ? (f.has3d ? (f.hasDxf ? '来自 3D + DXF' : '来自 3D 模型') : '来自 DXF 展开图') : `三角面 ${int(f.triCount)}${f.faceCount ? ' · B-Rep 面 ' + f.faceCount : ''}`}</small></div>
+    <div><label>识别特征</label><b>${featBits.join(' · ')}</b><small>${r.mode === 'sheet'
+      ? (f.has3d ? (f.hasDxf ? '来自 3D + DXF' : '来自 3D 模型') : '来自 DXF 展开图')
+      : `三角面 ${int(f.triCount)}${f.faceCount ? ' · B-Rep 面 ' + f.faceCount : ''}`}</small></div>
   </div>
 
   ${matches.length ? `<div class="chips-line"><span class="chips-label">图纸识别：</span>${matches.map((x) =>
-    `<span class="mini-chip" title="${esc(x.snippet || '')}">${esc(FIELD_LABELS[x.field] || x.field)}：${esc(x.value)}</span>`).join('')}</div>` : ''}
+    `<span class="mini-chip" title="${esc(x.snippet || '')}">${esc(FIELD_LABELS[x.field] || x.field)}：${esc(Array.isArray(x.value) ? x.value.join(' ') : x.value)}</span>`).join('')}</div>` : ''}
 
   ${(f.notes || []).length ? `<div class="notes">${f.notes.map((n) => `<div>ⓘ ${esc(n)}</div>`).join('')}</div>` : ''}`;
 }
@@ -408,10 +722,13 @@ function renderTabsHtml(r) {
   </div>`;
 }
 
-function renderPanels(r, f) {
+/* ================= 明细面板（复用旧单零件版渲染，全部按传入的 part 渲染） ================= */
+function renderPanels(r, f, part) {
   const show = (k) => (state.tab === k ? '' : 'hidden');
   const p = r.price;
-  function panelBreakdown(r, f) {
+  const routeChoice = part ? part.routeChoice : null;
+
+  function panelBreakdown() {
     const rows = r.breakdown.map((b) => `<tr>
       <td><span class="gtag g-${/材料/.test(b.group) ? 'mat' : /加工/.test(b.group) ? 'op' : /表面|热处/.test(b.group) ? 'sur' : /管理|利润|包装/.test(b.group) ? 'oh' : 'tax'}">${esc(b.group)}</span></td>
       <td>${esc(b.name)}</td>
@@ -431,7 +748,7 @@ function renderPanels(r, f) {
     </div>`;
   }
 
-  function panelOps(r) {
+  function panelOps() {
     const rows = (r.ops || []).map((o) => `<tr>
       <td class="num">${o.seq}</td>
       <td>${esc(o.name)}${o.amortized ? ' <span class="badge b-small">摊</span>' : ''}</td>
@@ -452,7 +769,7 @@ function renderPanels(r, f) {
     </div>`;
   }
 
-  function panelRoutes(r) {
+  function panelRoutes() {
     const rows = (r.routes || []).map((x) => `<tr class="${x.key === r.chosenRoute ? 'chosen' : ''}">
       <td><b>${esc(x.name)}</b>
         ${x.key === r.chosenRoute ? ' <span class="badge b-ok">当前采用</span>' : ''}
@@ -470,13 +787,13 @@ function renderPanels(r, f) {
         <tbody>${rows}</tbody>
       </table></div>
       <div class="notes">
-        默认自动选「单件最低」的路线；你也可以按产能/外协能力手动指定。
-        ${state.routeChoice ? `<button type="button" class="btn ghost small" data-route-reset="1">恢复自动选优</button>` : ''}
+        默认自动选「单件最低」的路线；你也可以按产能/外协能力手动指定（只影响当前零件）。
+        ${routeChoice ? `<button type="button" class="btn ghost small" data-route-reset="1">恢复自动选优</button>` : ''}
       </div>
     </div>`;
   }
 
-  function panelTable(r) {
+  function panelTable() {
     const rows = (r.table || []).map((t) => `<tr class="${t.qty === r.qty ? 'chosen' : ''}">
       <td class="num">${int(t.qty)}</td>
       <td class="num"><b>${num(t.unit)}</b></td>
@@ -490,11 +807,11 @@ function renderPanels(r, f) {
         <thead><tr><th class="num" style="width:90px">数量（件）</th><th class="num">单件含税</th><th class="num">单件未税</th><th class="num">整单含税</th><th class="num">批量折扣</th><th>备注</th></tr></thead>
         <tbody>${rows}</tbody>
       </table></div>
-      <div class="notes">批量价按当前选定路线（${esc(r.chosenRoute)}）与当前参数计算；一次性费用随数量摊薄，折扣档来自费率表 overhead.batchDiscount。</div>
+      <div class="notes">批量价按当前选定路线（${esc(routeName(r))}）与当前参数计算；一次性费用随数量摊薄，折扣档来自费率表 overhead.batchDiscount。</div>
     </div>`;
   }
 
-  function panelAssume(r, f) {
+  function panelAssume() {
     const li = (arr) => arr.map((x) => `<li>${esc(x)}</li>`).join('');
     const matches = (f.drawing && f.drawing.matches) || [];
     return `<div class="tab-panel" data-panel="assume" ${show('assume')}>
@@ -514,18 +831,27 @@ function renderPanels(r, f) {
         <div class="assume-card">
           <h4>图纸识别项（${matches.length}）</h4>
           ${matches.length ? `<table class="tbl mini"><thead><tr><th>字段</th><th>值</th><th>原文片段</th></tr></thead><tbody>${matches.map((x) =>
-            `<tr><td>${esc(FIELD_LABELS[x.field] || x.field)}</td><td><b>${esc(x.value)}</b></td><td class="detail">${esc(x.snippet || '')}</td></tr>`).join('')}</tbody></table>` : '<div class="ok-line">未识别到图纸文字要求（无 PDF/DXF 文字或扫描件）</div>'}
+            `<tr><td>${esc(FIELD_LABELS[x.field] || x.field)}</td><td><b>${esc(Array.isArray(x.value) ? x.value.join(' ') : x.value)}</b></td><td class="detail">${esc(x.snippet || '')}</td></tr>`).join('')}</tbody></table>` : '<div class="ok-line">未识别到图纸文字要求（无 PDF/DXF 文字或扫描件）</div>'}
         </div>
       </div>
     </div>`;
   }
 
-  return panelBreakdown(r, f) + panelOps(r) + panelRoutes(r) + panelTable(r) + panelAssume(r, f);
+  return panelBreakdown() + panelOps() + panelRoutes() + panelTable() + panelAssume();
 }
 
 /* ================= 打印报价单 ================= */
-function buildPrintHTML() {
-  const r = state.result, f = state.features;
+function quoteMeta() {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const ymd = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`;
+  const ts = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  const quoteNo = 'Q' + ymd + '-' + String(Math.floor(Math.random() * 9000) + 1000);
+  return { ymd, ts, quoteNo };
+}
+
+function buildPrintHTML(part) {
+  const r = part.result, f = part.features;
   if (!r) return '';
   const p = r.price, mat = r.material;
   const route = (r.routes || []).find((x) => x.key === r.chosenRoute) || {};
@@ -534,9 +860,7 @@ function buildPrintHTML() {
     : (f.dxf && f.dxf.bbox
       ? `${Math.round(f.dxf.bbox.w * 10) / 10} × ${Math.round(f.dxf.bbox.h * 10) / 10} × ${f.sheet.thickness || r.params.thickness || '?'} mm（展开）`
       : '—');
-  const now = new Date();
-  const ts = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-  const quoteNo = 'Q' + now.getFullYear() + String(now.getMonth() + 1).padStart(2, '0') + String(now.getDate()).padStart(2, '0') + '-' + String(Math.floor(Math.random() * 9000) + 1000);
+  const { ts, quoteNo } = quoteMeta();
   const breakdownRows = r.breakdown.map((b) => `<tr><td>${esc(b.group)}</td><td>${esc(b.name)}</td><td class="d">${esc(b.detail || '')}</td><td class="n">${b.amount == null ? '—' : num(b.amount)}</td></tr>`).join('');
   const opsRows = (r.ops || []).map((o) => `<tr><td class="n">${o.seq}</td><td>${esc(o.name)}</td><td>${esc(o.machine || '—')}</td><td class="n">${o.min ? num(o.min, 2) : '—'}</td><td class="n">${o.rate ? num(o.rate, 1) : '—'}</td><td class="n">${num(o.cost)}</td><td class="d">${esc(o.note || '')}</td></tr>`).join('');
   const tableRows = (r.table || []).map((t) => `<tr><td class="n">${int(t.qty)}</td><td class="n">${num(t.unit)}</td><td class="n">${num(t.total)}</td><td class="n">${t.discount !== 1 ? '×' + t.discount : '—'}</td></tr>`).join('');
@@ -544,13 +868,13 @@ function buildPrintHTML() {
   <div class="pq">
     <div class="pq-head">
       <div>
-        <h1>零件报价单</h1>
+        <h1>零件报价单 · ${esc(part.name)}</h1>
         <div class="pq-sub">机加 / 钣金 在线核价估算 · 币种 CNY · ${p.includeTax ? '含税价（增值税 13%）' : '未税价'}</div>
       </div>
       <div class="pq-no">报价编号：${quoteNo}<br>报价时间：${ts}</div>
     </div>
     <table class="pq-tbl pq-kv">
-      <tr><th>零件 / 文件</th><td>${esc(f.fileName || '—')}</td><th>材料</th><td>${esc(mat.name)}（${num(mat.price)} 元/kg）</td></tr>
+      <tr><th>零件 / 文件</th><td>${esc(part.name)}（${esc(part.files.map((x) => x.name).join('、') || '—')}）</td><th>材料</th><td>${esc(mat.name)}（${num(mat.price)} 元/kg）</td></tr>
       <tr><th>数量</th><td>${int(r.qty)} 件</td><th>工艺类型 / 路线</th><td>${r.mode === 'sheet' ? '钣金' : '机加工'} · ${esc(route.name || r.chosenRoute)}</td></tr>
       <tr><th>成品尺寸</th><td>${dims} mm</td><th>精度 / 表面</th><td>${esc(r.input.tolerance)} / ${esc(r.input.roughness)}${r.input.surface.length ? ' · ' + esc(r.input.surface.join('、')) : ''}</td></tr>
       <tr><th>单件报价（${p.includeTax ? '含税' : '未税'}）</th><td class="big">¥ ${num(p.unit)}</td><th>整单合计</th><td class="big">¥ ${num(p.total)}</td></tr>
@@ -582,6 +906,74 @@ function buildPrintHTML() {
   </div>`;
 }
 
+function buildPrintSummaryHTML() {
+  const priced = state.parts.filter((p) => p.result);
+  const anyTax = priced.length ? priced[0].result.price.includeTax : true;
+  const { ts, quoteNo } = quoteMeta();
+  const rows = state.parts.map((p, i) => {
+    const r = p.result;
+    if (!r) {
+      return `<tr><td class="n">${i + 1}</td><td>${esc(p.name)}<div class="d">${esc(p.files.map((x) => x.name).join('、'))}</div></td><td>—</td><td>—</td><td class="n">—</td><td class="n">—</td><td class="n">—</td><td class="d">${esc(partBlockedReason(p) || '无法核价')}</td></tr>`;
+    }
+    const gapN = (r.gaps || []).length;
+    return `<tr>
+      <td class="n">${i + 1}</td>
+      <td>${esc(p.name)}<div class="d">${esc(p.files.map((x) => x.name).join('、'))}</div></td>
+      <td>${r.mode === 'sheet' ? '钣金' : '机加工'}</td>
+      <td>${esc(r.material.name)}</td>
+      <td class="n">${int(r.qty)}</td>
+      <td class="n">¥ ${num(r.price.unit)}</td>
+      <td class="n"><b>¥ ${num(r.price.total)}</b></td>
+      <td class="d">置信 ${Math.round(r.price.confidence * 100)}%${gapN ? ` · 待确认 ${gapN} 项` : ''}</td>
+    </tr>`;
+  }).join('');
+  const totalAll = priced.reduce((s, p) => s + p.result.price.total, 0);
+  const totalExcl = priced.reduce((s, p) => s + p.result.price.totalExclTax, 0);
+  const totalQty = priced.reduce((s, p) => s + p.result.qty, 0);
+  const gaps = [];
+  state.parts.forEach((p, i) => {
+    if (!p.result) return;
+    for (const g of (p.result.gaps || [])) gaps.push(`${i + 1}. ${p.name}：${g}`);
+  });
+  return `
+  <div class="pq">
+    <div class="pq-head">
+      <div>
+        <h1>批量零件报价汇总单</h1>
+        <div class="pq-sub">机加 / 钣金 在线核价估算 · 币种 CNY · ${anyTax ? '含税价（增值税 13%）' : '未税价'}</div>
+      </div>
+      <div class="pq-no">报价编号：${quoteNo}<br>报价时间：${ts}</div>
+    </div>
+    <table class="pq-tbl">
+      <thead><tr><th class="n">#</th><th>零件 / 文件</th><th>类型</th><th>材料</th><th class="n">数量</th><th class="n">单件（${anyTax ? '含税' : '未税'}）</th><th class="n">整单</th><th>状态</th></tr></thead>
+      <tbody>${rows}</tbody>
+      <tfoot><tr>
+        <td colspan="4" class="n">合计（${priced.length} / ${state.parts.length} 个可核价零件）</td>
+        <td class="n">${int(totalQty)}</td><td class="n">—</td>
+        <td class="n"><b>¥ ${num(totalAll)}</b>${totalExcl !== totalAll ? `（未税 ¥ ${num(totalExcl)}）` : ''}</td>
+        <td></td>
+      </tr></tfoot>
+    </table>
+
+    <h2>待确认项汇总（${gaps.length}）</h2>
+    ${gaps.length ? `<ul class="pq-list">${gaps.map((g) => `<li class="gap">${esc(g)}</li>`).join('')}</ul>` : '<div class="pq-foot">无待确认项。</div>'}
+
+    <div class="pq-foot">说明：本汇总单为基于上传模型/图纸与内置（或自定义）费率表的自动估算；每个零件的成本明细、工序列表、工艺路线对比与批量价格见各零件明细页。正式报价请以实际图纸复核、材料行情与贵司费率校准为准。</div>
+    <div class="pq-sign"><span>报价人：________</span><span>审核：________</span><span>客户确认：________</span><span>日期：________</span></div>
+  </div>`;
+}
+
+function printPart(part) {
+  if (!part || !part.result) { showToast('该零件尚未完成核价', 'error'); return; }
+  $('print-area').innerHTML = buildPrintHTML(part);
+  window.print();
+}
+function printSummary() {
+  if (!state.parts.some((p) => p.result)) { showToast('还没有可核价的零件', 'error'); return; }
+  $('print-area').innerHTML = buildPrintSummaryHTML();
+  window.print();
+}
+
 /* ================= CSV 导出 ================= */
 function download(name, content, type) {
   const blob = new Blob([content], { type });
@@ -595,12 +987,13 @@ function download(name, content, type) {
 const csvCell = (s) => { s = String(s ?? ''); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
 const toCSV = (rows) => '\ufeff' + rows.map((r) => r.map(csvCell).join(',')).join('\r\n');
 
-function exportResultCSV() {
-  const r = state.result; if (!r) return;
+function exportPartCSV(part) {
+  const r = part && part.result; if (!r) { showToast('该零件尚未完成核价', 'error'); return; }
+  const f = part.features;
   const rows = [];
-  rows.push(['零件/文件', state.features.fileName || '']);
+  rows.push(['零件', part.name, '文件', part.files.map((x) => x.name).join('、')]);
   rows.push(['材料', r.material.name, '单价(元/kg)', r.material.price, '来源', r.material.priceSource]);
-  rows.push(['数量', r.qty, '工艺类型', r.mode === 'sheet' ? '钣金' : '机加工', '路线', r.chosenRoute]);
+  rows.push(['数量', r.qty, '工艺类型', r.mode === 'sheet' ? '钣金' : '机加工', '路线', routeName(r)]);
   rows.push(['单件未税', r.price.unitExclTax, '单件含税', r.price.unitInclTax, '整单含税', r.price.totalInclTax]);
   rows.push(['区间下限', r.price.low, '区间上限', r.price.high, '置信度', r.price.confidence]);
   rows.push([]);
@@ -620,9 +1013,38 @@ function exportResultCSV() {
   rows.push(['数量', '单件含税', '整单含税', '折扣']);
   for (const t of r.table) rows.push([t.qty, t.unit, t.total, t.discount]);
   rows.push([]);
+  rows.push(['计算假设']);
+  for (const x of (r.assumptions || [])) rows.push([x]);
+  rows.push([]);
   rows.push(['待确认项']);
-  for (const g of r.gaps || []) rows.push([g]);
-  download(`报价明细-${(state.features.fileName || 'part').replace(/\.[^.]+$/, '')}.csv`, toCSV(rows), 'text/csv;charset=utf-8');
+  for (const g of (r.gaps || [])) rows.push([g]);
+  download(`报价明细-${part.name || 'part'}.csv`, toCSV(rows), 'text/csv;charset=utf-8');
+}
+
+function exportSummaryCSV() {
+  const priced = state.parts.filter((p) => p.result);
+  if (!priced.length) { showToast('还没有可核价的零件', 'error'); return; }
+  const rows = [];
+  rows.push(['批量零件核价汇总', '生成时间', quoteMeta().ts]);
+  rows.push(['#', '零件', '文件', '类型', '路线', '材料', '材料单价(元/kg)', '数量', '单件未税', '单件含税', '整单未税', '整单含税', '置信度', '待确认项数', '状态']);
+  state.parts.forEach((p, i) => {
+    const r = p.result;
+    if (!r) { rows.push([i + 1, p.name, p.files.map((x) => x.name).join('、'), '', '', '', '', '', '', '', '', '', '', '', partBlockedReason(p) || '无法核价']); return; }
+    rows.push([
+      i + 1, p.name, p.files.map((x) => x.name).join('、'),
+      r.mode === 'sheet' ? '钣金' : '机加工', routeName(r), r.material.name, r.material.price,
+      r.qty, r.price.unitExclTax, r.price.unitInclTax, r.price.totalExclTax, r.price.totalInclTax,
+      r.price.confidence, (r.gaps || []).length, '已核价',
+    ]);
+  });
+  const totalAll = priced.reduce((s, p) => s + p.result.price.total, 0);
+  const totalExcl = priced.reduce((s, p) => s + p.result.price.totalExclTax, 0);
+  rows.push([]);
+  rows.push(['合计', `${priced.length} / ${state.parts.length} 个可核价零件`, '', '', '', '', '', priced.reduce((s, p) => s + p.result.qty, 0), '', '', totalExcl, totalAll]);
+  rows.push([]);
+  rows.push(['待确认项汇总']);
+  state.parts.forEach((p, i) => { if (p.result) for (const g of (p.result.gaps || [])) rows.push([`${i + 1}. ${p.name}`, g]); });
+  download(`报价汇总-${quoteMeta().ymd}.csv`, toCSV(rows), 'text/csv;charset=utf-8');
 }
 
 /* ================= 费率表弹窗 ================= */
@@ -672,8 +1094,8 @@ function saveRatesFromModal() {
   persistRates();
   closeRates();
   updateMaterialHint();
-  recalc();
-  showToast('费率已保存，并按新费率重算');
+  recalcAll(true);
+  showToast('费率已保存，并按新费率重算全部零件');
 }
 function exportRatesCSV() {
   download('cnc-quote-rates.csv', ratesToCSV(state.rates), 'text/csv;charset=utf-8');
@@ -686,8 +1108,8 @@ async function importRatesCSV(file) {
     persistRates();
     renderRatesRows();
     updateMaterialHint();
-    recalc();
-    showToast('已导入费率表并重算');
+    recalcAll(true);
+    showToast('已导入费率表并重算全部零件');
   } catch (e) {
     showToast('导入失败：' + e.message, 'error');
   }
@@ -697,17 +1119,21 @@ function resetRates() {
   try { localStorage.removeItem(LS_RATES); } catch { /* ignore */ }
   renderRatesRows();
   updateMaterialHint();
-  recalc();
-  showToast('已恢复默认费率');
+  recalcAll(true);
+  showToast('已恢复默认费率并重算');
 }
 
 /* ================= 行情 ================= */
 async function initMarket() {
-  const m = await loadMarket('./data/prices.json');
-  state.market = m;
+  try {
+    const m = await loadMarket('./data/prices.json');
+    state.market = m;
+  } catch (e) {
+    state.market = null;
+  }
   renderMarket();
   updateMaterialHint();
-  recalc();
+  recalcAll(true);
 }
 function renderMarket() {
   const m = state.market;
@@ -747,91 +1173,236 @@ function showToast(msg, type = 'ok') {
   state.toastTimer = setTimeout(() => { el.hidden = true; }, 2600);
 }
 
+/* ================= 自动识别提示 ================= */
+function updateAutoHints() {
+  const el = $('surface-hint');
+  if (!el) return;
+  const p = activePart();
+  const g = readGlobals();
+  const bits = [];
+  if (!g.surface.length && p && p.features) {
+    const s = p.features.suggest || {};
+    const surf = suggestSurfaces(s.surface);
+    if (surf.length) bits.push(`当前零件「${p.name}」自动识别：${surf.join('、')}`);
+    else bits.push(`当前零件「${p.name}」未识别到图纸表面处理；未勾选 = 无 / 按图纸`);
+  } else if (!g.surface.length) {
+    bits.push('未勾选 = 按各零件图纸自动识别；勾选 = 对全部零件强制覆盖');
+  } else {
+    bits.push(`已手动勾选：${g.surface.join('、')}（覆盖全部零件的图纸识别）`);
+  }
+  if (p && p.features) {
+    const s = p.features.suggest || {};
+    const auto = [];
+    if (g.material ? false : (s.material || DEFAULT_MATERIAL)) auto.push(`材料 ${s.material ? (findMaterialByName(String(s.material)) || s.material) : DEFAULT_MATERIAL}`);
+    if (!g.qtyAuto) auto.push('数量按左侧固定值');
+    else if (s.qty) auto.push(`数量 ${s.qty} 件（图纸）`);
+    if (!g.roughness && s.roughness && RA_LIST.includes(s.roughness)) auto.push(`粗糙度 ${s.roughness}`);
+    if (!g.tolerance && s.tolerance && TOL_LIST.includes(s.tolerance)) auto.push(`公差 ${s.tolerance}`);
+    if (auto.length) bits.push('｜' + esc(auto.join(' · ')));
+  }
+  el.innerHTML = bits.join(' ');
+}
+
 /* ================= 示例 ================= */
 async function loadDemo() {
   try {
+    const names = ['sample-block.step', 'sample-plate.stl', 'sample-sheet.dxf'];
+    const res = await Promise.all(names.map((n) => fetch('./samples/' + n)));
     const files = [];
-    const [a, b] = await Promise.all([
-      fetch('./samples/sample-plate.stl'),
-      fetch('./samples/sample-sheet.dxf'),
-    ]);
-    if (a.ok) files.push(new File([await a.blob()], 'sample-plate.stl'));
-    if (b.ok) files.push(new File([await b.blob()], 'sample-sheet.dxf'));
+    for (let i = 0; i < names.length; i++) {
+      if (res[i].ok) files.push(new File([await res[i].blob()], names[i]));
+    }
     if (!files.length) { showToast('示例文件不可用（samples/ 未找到）', 'error'); return; }
-    state.edited.clear();
+    // 清空当前内容，载入确定性的示例
+    state.files = []; state.parts = []; state.badFiles = []; state.activeId = null;
+    renderInvalidFiles(); renderPartList(); updateParseStatus(); renderResult();
     await handleFiles(files);
-    showToast('已载入示例：带孔安装板（STL）+ 钣金展开图（DXF）');
+    showToast(`已载入示例：${state.parts.length} 个零件（STEP 机加块 + STL 安装板 + DXF 钣金件）`);
   } catch (e) {
     showToast('载入示例失败：' + (e && e.message ? e.message : e), 'error');
   }
 }
 
+/* ================= 删除 ================= */
+function removeFile(fileId) {
+  const idx = state.files.findIndex((f) => f.id === fileId);
+  if (idx < 0) return;
+  const item = state.files[idx];
+  state.files.splice(idx, 1);
+  const part = partById(item.partId);
+  if (part) {
+    part.files = part.files.filter((x) => x.id !== fileId);
+    if (!part.files.length) {
+      state.parts.splice(state.parts.indexOf(part), 1);
+      if (state.activeId === part.id) state.activeId = null;
+    } else {
+      derivePart(part);
+      recalcPart(part);
+    }
+  }
+  renderPartList(); updateParseStatus(); renderResult();
+}
+function removeBadFile(id) {
+  state.badFiles = state.badFiles.filter((b) => b.id !== id);
+  renderInvalidFiles();
+}
+
+function selectPart(id) {
+  if (id != null && !partById(id)) return;
+  state.activeId = id;
+  renderResult();
+  renderPartList();
+}
+
+/** 重命名零件；若新名字与其他零件同名，则把当前零件的文件并入那个零件 */
+function renamePart(id) {
+  const part = partById(id);
+  if (!part) return;
+  const input = window.prompt('修改零件名（会按新名字重新归组；若与其他零件同名，则自动合并到那个零件）：', part.name);
+  if (input == null) return;
+  const raw = String(input).trim();
+  if (!raw) return;
+  const newName = partDisplayName(raw) || raw;
+  const key = newName.toLowerCase().replace(/\s+/g, ' ').trim();
+  if (key === part.key) { part.name = newName; renderPartList(); renderResult(); return; }
+  const other = state.parts.find((p) => p !== part && p.key === key);
+  if (other) {
+    for (const f of part.files) { f.partId = other.id; other.files.push(f); }
+    state.parts.splice(state.parts.indexOf(part), 1);
+    if (state.activeId === part.id) state.activeId = other.id;
+    derivePart(other);
+    recalcPart(other);
+    renderPartList(); updateParseStatus(); renderResult();
+    showToast(`已合并「${part.name}」→「${other.name}」（${other.files.length} 个文件）`);
+  } else {
+    part.key = key;
+    part.name = newName;
+    recalcPart(part);
+    renderPartList(); renderResult();
+    showToast(`已重命名为「${newName}」`);
+  }
+}
+
 /* ================= 事件绑定 ================= */
 function bindEvents() {
+  EMPTY_TIPS_HTML = $('empty-tips') ? $('empty-tips').innerHTML : '';
+
   const drop = $('drop'), input = $('file-input');
   drop.addEventListener('click', () => input.click());
   drop.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); input.click(); } });
   input.addEventListener('change', () => { const fs = [...input.files]; input.value = ''; handleFiles(fs); });
-  ['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('drag'); }));
-  ['dragleave', 'drop'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove('drag'); }));
+  ['dragenter', 'dragover'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); e.stopPropagation(); drop.classList.add('drag'); }));
+  ['dragleave', 'drop'].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); e.stopPropagation(); drop.classList.remove('drag'); }));
   drop.addEventListener('drop', (e) => {
     const fs = [...(e.dataTransfer && e.dataTransfer.files ? e.dataTransfer.files : [])];
     if (fs.length) handleFiles(fs);
   });
-  // 防止拖到页面其他位置跳转
   window.addEventListener('dragover', (e) => e.preventDefault());
   window.addEventListener('drop', (e) => e.preventDefault());
 
-  $('file-list').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-del]');
-    if (!btn) return;
-    const id = Number(btn.dataset.del);
-    state.files = state.files.filter((f) => f.id !== id);
-    renderFileList();
-    deriveGeometry();
-    applySuggestFromFeatures();
-    recalc();
-    updateParseStatus();
+  // 左侧：零件清单（卡片切换、删除文件、键盘）
+  $('part-list').addEventListener('click', (e) => {
+    const rn = e.target.closest('[data-rename-part]');
+    if (rn) { e.stopPropagation(); renamePart(Number(rn.dataset.renamePart)); return; }
+    const del = e.target.closest('[data-del-file]');
+    if (del) { e.stopPropagation(); removeFile(Number(del.dataset.delFile)); return; }
+    const card = e.target.closest('.part-card');
+    if (card) selectPart(Number(card.dataset.partId));
+  });
+  $('part-list').addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const card = e.target.closest('.part-card');
+    if (!card || e.target.closest('[data-del-file]') || e.target.closest('[data-rename-part]')) return;
+    e.preventDefault();
+    selectPart(Number(card.dataset.partId));
+  });
+  $('invalid-files').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-del-bad]');
+    if (b) removeBadFile(Number(b.dataset.delBad));
   });
 
+  // 参数区
   const panel = $('input-panel');
   panel.addEventListener('input', (e) => {
-    const t = e.target;
-    if (t.matches('input[type="number"], input[type="text"]')) {
-      if (t.id) state.edited.add(t.id);
-      scheduleRecalc();
-    }
+    if (e.target.matches('input[type="number"], input[type="text"]')) scheduleRecalc();
   });
   panel.addEventListener('change', (e) => {
     const t = e.target;
-    if (t.matches('#in-surface input')) { state.edited.add('in-surface'); recalc(); return; }
+    if (t.matches('#in-surface input') || t.id === 'in-qty-auto') { recalcAll(true); return; }
     if (!t.id) return;
-    state.edited.add(t.id);
     if (t.id === 'in-material') updateMaterialHint();
-    recalc();
+    recalcAll(true);
   });
 
-  $('btn-calc').addEventListener('click', () => { recalc(); showToast('已重新计算'); });
+  $('btn-calc').addEventListener('click', () => { recalcAll(true); showToast('已按当前参数重算全部零件'); });
   $('btn-demo').addEventListener('click', loadDemo);
-  $('btn-print').addEventListener('click', () => {
-    if (!state.result) { showToast('请先上传模型/图纸并完成核价', 'error'); return; }
-    $('print-area').innerHTML = buildPrintHTML();
-    window.print();
+
+  // 右侧：结果区委托（切换条 / 总览行 / tabs / 路线 / 按钮）
+  const body = $('result-body');
+  body.addEventListener('click', (e) => {
+    const renBtn = e.target.closest('[data-rename-part]');
+    if (renBtn) { renamePart(Number(renBtn.dataset.renamePart)); return; }
+    const viewBtn = e.target.closest('[data-view="overview"]');
+    if (viewBtn) { selectPart(null); return; }
+
+    const delTab = e.target.closest('[data-tab]');
+    if (delTab && !delTab.matches('[data-part-id]')) { state.tab = delTab.dataset.tab; renderResult(); return; }
+
+    const routeBtn = e.target.closest('[data-route]');
+    if (routeBtn) {
+      const part = activePart(); if (!part) return;
+      part.routeChoice = routeBtn.dataset.route;
+      recalcPart(part); renderResult(); renderPartList();
+      showToast('已切换工艺路线（仅当前零件）');
+      return;
+    }
+    if (e.target.closest('[data-route-reset]')) {
+      const part = activePart(); if (!part) return;
+      part.routeChoice = null;
+      recalcPart(part); renderResult(); renderPartList();
+      return;
+    }
+
+    const prev = e.target.closest('[data-part-prev]');
+    if (prev) {
+      const i = state.parts.findIndex((p) => p.id === Number(prev.dataset.partPrev));
+      if (i > 0) selectPart(state.parts[i - 1].id);
+      return;
+    }
+    const next = e.target.closest('[data-part-next]');
+    if (next) {
+      const i = state.parts.findIndex((p) => p.id === Number(next.dataset.partNext));
+      if (i >= 0 && i < state.parts.length - 1) selectPart(state.parts[i + 1].id);
+      return;
+    }
+    const printPartBtn = e.target.closest('[data-print-part]');
+    if (printPartBtn) { printPart(partById(Number(printPartBtn.dataset.printPart))); return; }
+    const expPartBtn = e.target.closest('[data-export-part]');
+    if (expPartBtn) { exportPartCSV(partById(Number(expPartBtn.dataset.exportPart))); return; }
+
+    if (e.target.closest('#btn-export-csv')) { exportPartCSV(activePart()); return; }
+    if (e.target.closest('#btn-export-summary')) { exportSummaryCSV(); return; }
+    if (e.target.closest('#btn-print-all')) { printSummary(); return; }
+
+    const pidEl = e.target.closest('[data-part-id]');
+    if (pidEl) { selectPart(Number(pidEl.dataset.partId)); return; }
+  });
+  body.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const sec = e.target.closest('[data-part-id]');
+    if (!sec || sec.matches('button')) return;
+    e.preventDefault();
+    selectPart(Number(sec.dataset.partId));
   });
 
-  $('result-body').addEventListener('click', (e) => {
-    const tabBtn = e.target.closest('[data-tab]');
-    if (tabBtn) { state.tab = tabBtn.dataset.tab; renderResult(); return; }
-    const rt = e.target.closest('[data-route]');
-    if (rt) { state.routeChoice = rt.dataset.route; recalc(); showToast('已切换工艺路线'); return; }
-    if (e.target.closest('[data-route-reset]')) { state.routeChoice = null; recalc(); return; }
-    if (e.target.closest('#btn-export-csv')) { exportResultCSV(); return; }
+  $('btn-print').addEventListener('click', () => {
+    const p = activePart();
+    if (p) printPart(p); else printSummary();
   });
 
   $('market-chip').addEventListener('click', () => {
     const box = $('market-box');
-    box.open = true;
-    box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    if (box) { box.open = true; box.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }
   });
 
   // 费率弹窗
@@ -864,7 +1435,9 @@ function bindEvents() {
 function boot() {
   initControls();
   bindEvents();
-  renderFileList();
+  renderPartList();
+  updateParseStatus();
+  renderInvalidFiles();
   renderResult();
   initMarket();
 }

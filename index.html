@@ -4,42 +4,60 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>机加 / 钣金 在线核价 · CNC &amp; Sheet Metal Quote</title>
-<meta name="description" content="上传 STEP/IGES/STL/DXF/PDF 图纸，自动识别特征并按行业费率与金属行情估算机加工、钣金件成本与报价。">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f62fe'/%3E%3Cpath d='M18 44V20h8l6 10 6-10h8v24h-7V31l-6 9h-2l-6-9v13z' fill='%23fff'/%3E%3C/svg%3E">
+<meta name="description" content="一次上传多个零件的 STEP/IGES/STL/DXF/PDF 图纸，自动按零件分组识别特征，按行业费率与金属行情分别估算机加工、钣金件成本与报价。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Cpath d='M18 44V20h8l6 10 6-10h8v24h-7V31l-6 9h-2l-6-9v13z' fill='%23fff'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="./assets/styles.css">
 </head>
 <body>
 <header class="topbar">
   <div class="brand">
-    <span class="logo">⚙</span>
-    <div>
+    <span class="logo" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9c.14.34.36.63.64.85.28.22.62.35.98.35H21a2 2 0 1 1 0 4h-.09c-.73 0-1.36.52-1.51 1.2z"/></svg>
+    </span>
+    <div class="brand-text">
       <div class="brand-title">机加 / 钣金 在线核价</div>
-      <div class="brand-sub">CNC &amp; Sheet Metal Cost Estimator · 本地计算 · 数据不上传</div>
+      <div class="brand-sub">CNC &amp; Sheet Metal Cost Estimator · 本地计算 · 文件不上传</div>
     </div>
   </div>
   <div class="top-actions">
-    <span id="market-chip" class="chip" title="点击查看行情明细">行情加载中…</span>
+    <button id="market-chip" class="chip" type="button" title="点击查看金属行情明细">行情加载中…</button>
     <button id="btn-rates" class="btn ghost" type="button">费率表</button>
-    <button id="btn-print" class="btn ghost" type="button">打印 / 导出 PDF</button>
+    <button id="btn-print" class="btn ghost" type="button">打印 / PDF</button>
     <button id="btn-help" class="btn ghost" type="button">使用说明</button>
   </div>
 </header>
 
 <main class="layout">
   <!-- ============ 左侧：输入 ============ -->
-  <section class="panel inputs" id="input-panel">
-    <h2><span class="step">1</span> 上传模型 / 图纸</h2>
-    <div id="drop" class="dropzone" tabindex="0">
-      <div class="dz-icon">⬆</div>
+  <aside class="panel inputs" id="input-panel">
+    <div class="panel-head">
+      <h2><span class="step">1</span>上传零件</h2>
+      <span class="panel-hint">多个零件一次上传 · 同名文件自动归组</span>
+    </div>
+    <div id="drop" class="dropzone" tabindex="0" role="button" aria-label="上传模型或图纸">
+      <div class="dz-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m6 10 6-6 6 6"/><path d="M4 20h16"/></svg>
+      </div>
       <div class="dz-main">拖拽文件到这里，或 <u>点击选择</u></div>
       <div class="dz-sub">3D：STEP / STP · IGES · BREP · STL · OBJ · 3MF　｜　2D：DXF 展开图 · PDF 图纸</div>
       <input id="file-input" type="file" multiple hidden
         accept=".step,.stp,.STEP,.STP,.iges,.igs,.brep,.stl,.obj,.3mf,.dxf,.DXF,.pdf,.PDF">
     </div>
-    <ul id="file-list" class="file-list"></ul>
+
+    <div id="part-section" class="part-section" hidden>
+      <div class="sec-row">
+        <span class="sec-label">零件清单</span>
+        <span id="part-count" class="count-pill">0 个零件</span>
+      </div>
+      <div id="part-list" class="part-list"></div>
+    </div>
+    <div id="invalid-files" class="invalid-files" hidden></div>
     <div id="parse-status" class="parse-status"></div>
 
-    <h2><span class="step">2</span> 报价参数</h2>
+    <div class="sec-head">
+      <h2><span class="step">2</span>报价参数</h2>
+      <span class="panel-hint">全部零件共用；「自动」按各零件图纸识别</span>
+    </div>
     <div class="form">
       <label class="field">
         <span>材料</span>
@@ -49,10 +67,13 @@
         <span>材料单价 <small>元/kg（留空=行情自动）</small></span>
         <input id="in-manual-price" type="number" step="0.01" min="0" placeholder="自动">
       </label>
-      <label class="field">
-        <span>数量（件）</span>
-        <input id="in-qty" type="number" min="1" step="1" value="10">
-      </label>
+      <div class="field">
+        <span>数量（件）<small>每零件</small></span>
+        <div class="inline-ctl">
+          <input id="in-qty" type="number" min="1" step="1" value="10" aria-label="数量（件）">
+          <label class="mini-check" title="按图纸标注数量；图纸未标注时使用左侧数量"><input id="in-qty-auto" type="checkbox" checked><span>按图纸</span></label>
+        </div>
+      </div>
       <label class="field">
         <span>零件类型</span>
         <select id="in-mode">
@@ -83,23 +104,28 @@
       <div class="field full">
         <span>表面处理（可多选）</span>
         <div id="in-surface" class="chips"></div>
+        <div id="surface-hint" class="field-hint"></div>
       </div>
     </div>
 
     <details class="adv" id="adv">
-      <summary>高级参数（钣金 / 焊接 / 手动修正）</summary>
+      <summary>高级参数（钣金 / 焊接 / 全局手动覆盖）</summary>
       <div class="form">
         <label class="field">
-          <span>板厚 <small>mm（自动=识别值）</small></span>
+          <span>板厚 <small>mm（留空=自动）</small></span>
           <input id="in-thickness" type="number" step="0.1" min="0" placeholder="自动">
         </label>
         <label class="field">
-          <span>折弯刀数 <small>（自动=识别）</small></span>
+          <span>折弯刀数 <small>（留空=自动）</small></span>
           <input id="in-bends" type="number" step="1" min="0" placeholder="自动">
         </label>
         <label class="field">
-          <span>攻丝孔数 <small>（自动=图纸）</small></span>
+          <span>攻丝孔数 <small>（留空=自动）</small></span>
           <input id="in-taps" type="number" step="1" min="0" placeholder="自动">
+        </label>
+        <label class="field">
+          <span>孔数覆盖 <small>（留空=自动）</small></span>
+          <input id="in-holecount" type="number" step="1" min="0" placeholder="自动">
         </label>
         <label class="field">
           <span>额外钻孔数</span>
@@ -131,19 +157,15 @@
           <input id="in-assembly" type="number" step="1" min="0" value="0">
         </label>
         <label class="field">
-          <span>毛坯单边余量 <small>mm（自动=2）</small></span>
+          <span>毛坯单边余量 <small>mm（留空=费率默认）</small></span>
           <input id="in-margin" type="number" step="0.5" min="0" placeholder="自动">
-        </label>
-        <label class="field">
-          <span>孔数覆盖 <small>（自动=识别）</small></span>
-          <input id="in-holecount" type="number" step="1" min="0" placeholder="自动">
         </label>
       </div>
     </details>
 
     <div class="calc-row">
-      <button id="btn-calc" class="btn primary" type="button">重新计算报价</button>
-      <span class="hint">参数修改后自动重算</span>
+      <button id="btn-calc" class="btn primary" type="button">重新计算全部零件</button>
+      <span class="hint">修改参数后自动重算</span>
     </div>
 
     <details class="market-box" id="market-box">
@@ -151,20 +173,23 @@
       <div id="market-table"></div>
       <div class="tiny">数据：上期所主力合约收盘价（东方财富接口 + 上期所官网每日行情交叉校验），由 GitHub Actions 每个交易日更新；材料价 = 基准价 × 行情联动系数，可手动覆盖。</div>
     </details>
-  </section>
+  </aside>
 
   <!-- ============ 右侧：结果 ============ -->
   <section class="panel result" id="result">
     <div id="empty-state" class="empty-state">
-      <div class="empty-icon">📐</div>
-      <h3>还没有可核价的零件</h3>
-      <p>左侧上传一个 3D 模型（STEP / STL / 3MF …）或 2D 图纸（DXF / PDF），也可以先 <button id="btn-demo" class="btn link" type="button">载入示例</button> 看看效果。</p>
-      <ul class="empty-tips">
-        <li>STEP/IGES/BREP：OpenCASCADE 内核在浏览器里直接解析（WASM）</li>
-        <li>DXF：识别圆（孔）、轮廓（切割长度）、折弯线图层、文字</li>
-        <li>PDF：抽取文字层里的材料、公差、粗糙度、螺纹、数量</li>
-        <li>所有计算都在本机浏览器完成，文件不会上传</li>
+      <div class="empty-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 3 7.5v9L12 21l9-4.5v-9z"/><path d="M3 7.5 12 12l9-4.5"/><path d="M12 12v9"/></svg>
+      </div>
+      <h3>一次上传多个零件，逐个核价</h3>
+      <p>把多个零件的 3D 模型与 2D 图纸一起拖进来：同名（忽略扩展名，以及 <code>-3D</code> / <code>-图纸</code> 等后缀）的文件会自动归为同一个零件，每个零件独立生成报价，可在「总览」与各零件明细之间自由切换。</p>
+      <ul class="empty-tips" id="empty-tips">
+        <li>3D 模型：STEP / IGES / BREP / STL / OBJ / 3MF；2D：DXF 展开图 / PDF 图纸</li>
+        <li>图纸文字会为每个零件自动识别材料、板厚/厚度、数量、表面处理、公差、粗糙度、螺纹</li>
+        <li>每个零件独立给出成本明细、工序列表、工艺路线对比、批量价格与待确认项</li>
+        <li>所有解析与计算都在本机浏览器完成，文件不会上传</li>
       </ul>
+      <button id="btn-demo" class="btn primary demo-btn" type="button">载入示例（3 个零件）</button>
     </div>
     <div id="result-body" hidden></div>
   </section>
@@ -175,7 +200,7 @@
   <div class="modal-card">
     <div class="modal-head">
       <h3>费率表 <small id="rates-meta"></small></h3>
-      <button id="btn-rates-close" class="btn ghost small" type="button">✕</button>
+      <button id="btn-rates-close" class="btn ghost small" type="button" aria-label="关闭">✕</button>
     </div>
     <div class="modal-tools">
       <input id="rates-filter" type="search" placeholder="筛选路径，如 laser / overhead / cnc_mill">
@@ -199,16 +224,21 @@
   <div class="modal-card narrow">
     <div class="modal-head">
       <h3>使用说明</h3>
-      <button id="btn-help-close" class="btn ghost small" type="button">✕</button>
+      <button id="btn-help-close" class="btn ghost small" type="button" aria-label="关闭">✕</button>
     </div>
     <div class="help-body">
-      <h4>流程</h4>
+      <h4>批量上传与零件分组</h4>
       <ol>
-        <li>上传 3D 模型（STEP/STP/IGES/BREP/STL/OBJ/3MF）或 2D 图纸（DXF/PDF）。3D 与 2D 可同时上传：几何以 3D 为准，公差/粗糙度/螺纹/表面处理以图纸为准。</li>
-        <li>系统自动识别：包围盒、体积、表面积、孔（按圆柱面聚类）、折弯、切割长度、穿孔数、图纸文字。</li>
-        <li>确认左侧材料/数量/公差/粗糙度/表面处理等参数（图纸识别到的会自动预填）。</li>
-        <li>查看右侧：成本明细、工序列表、工艺路线对比、批量价格、假设与待确认项；可切换工艺路线。</li>
-        <li>打印/导出 PDF 报价单。</li>
+        <li>一次可上传多个零件：3D 模型（STEP / STP / IGES / BREP / STL / OBJ / 3MF）与 2D 图纸（DXF / PDF）可混在一起传。</li>
+        <li>系统按<b>文件名</b>自动归组：主名相同（忽略大小写、扩展名，以及 <code>-3D</code>、<code>_2D</code>、<code>-图纸</code>、<code>模型</code> 等结尾标记）的文件属于同一个零件。例如 <code>支架A.step</code> + <code>支架A.pdf</code> 会合并为一个零件「支架A」。</li>
+        <li>右侧顶部是「全部总览」+ 各零件切换标签；左侧零件清单点击任意卡片也会切到该零件的报价。总览里点行或「明细」同样可进入。</li>
+      </ol>
+      <h4>每个零件的识别与报价</h4>
+      <ol>
+        <li>几何以 3D 模型为准；孔 / 折弯 / 螺纹 / 板厚 / 切割长度由 DXF 与图纸文字补充；图纸文字里的材料、数量、表面处理等会按零件自动采用（左侧参数保持「自动」时）。</li>
+        <li>左侧「报价参数」是<b>全部零件共用的默认值 / 手动覆盖</b>：选「自动」= 按各零件图纸识别，未识别的用默认值；选具体值 = 强制应用到全部零件。手动勾选表面处理会覆盖图纸识别。</li>
+        <li>每个零件可独立切换工艺路线（成本明细 / 工序列表 / 工艺路线对比 / 批量价格 / 假设与待确认）。</li>
+        <li>打印 / 导出 PDF：在总览时输出批量汇总单，在某零件明细时输出该零件报价单；CSV 同理（明细 CSV 与汇总 CSV）。</li>
       </ol>
       <h4>成本模型摘要</h4>
       <ul>
@@ -217,7 +247,7 @@
         <li><b>行情</b>：材料基准价 × 行情联动系数（沪铜/沪铝/沪镍/不锈钢/螺纹钢/热卷 主力合约相对基准日的涨跌），行情文件每个交易日自动更新。</li>
       </ul>
       <h4>免责声明</h4>
-      <p>本工具内置费率为行业示例值，仅用于快速估算与内部对齐口径；实际报价请用自家费率（费率表可编辑/导入）、实际图纸复核与历史价格校准。自动识别的特征（孔、折弯、螺纹等）为近似结果，请以“待确认项”和图纸为准。</p>
+      <p>本工具内置费率为行业示例值，仅用于快速估算与内部对齐口径；实际报价请用自家费率（费率表可编辑/导入）、实际图纸复核与历史价格校准。自动识别的特征（孔、折弯、螺纹等）为近似结果，请以每个零件的「待确认项」和图纸为准。</p>
     </div>
   </div>
 </div>
