@@ -1,7 +1,7 @@
 {
   "schema": "cnc-quote/prices@1",
   "trade_date": "2026-12-22",
-  "updated_at": "2026-12-22T08:12:20.327Z",
+  "updated_at": "2026-12-22T08:14:48.754Z",
   "sources": {
     "quote": "https://push2.eastmoney.com/api/qt/stock/get（secid=113.<代码>，沪铜/沪铝/…/沪银主连）",
     "crosscheck": "https://www.shfe.com.cn/data/tradedata/future/dailydata/kx<YYYYMMDD>.dat（上期所每日行情，主力=持仓量最大合约）"
