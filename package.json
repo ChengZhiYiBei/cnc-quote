@@ -1,0 +1,11 @@
+{
+  "name": "cnc-quote",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "机加工 / 钣金件 在线核价报价工具（纯静态，可部署 GitHub Pages）",
+  "scripts": {
+    "start": "node scripts/dev-server.mjs",
+    "prices": "node scripts/update-prices.mjs"
+  }
+}
