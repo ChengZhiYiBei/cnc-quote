@@ -1,8 +1,13 @@
 /**
- * 多零件页面控制器（v3）
- *   上传解析 → 按文件名归组（3D + 2D）→ 逐零件特征识别 → 参数合并（全局手动覆盖 + 零件图纸自动识别）
+ * 多零件页面控制器（v4）
+ *   上传解析 → 按文件名归组（3D + 2D）→ 逐零件特征识别 → 参数合并（全局默认 + 零件单独覆盖 + 零件图纸自动识别）
  *   → 批量核价（总览 + 逐零件明细）
  * 全部在浏览器本地完成，不上传任何文件。
+ *
+ * 参数作用域：
+ *   state.globals        全部零件的默认参数（总览状态下编辑左侧表单）
+ *   part.overrides       选中某零件后编辑左侧表单 → 仅记录在该零件上（与默认值相同的项自动移除）
+ *   生效参数             { ...state.globals, ...part.overrides } → buildPartInput()
  *
  * 关键约定（与 src/core/* 的真实导出对齐）：
  *   analyzePart({ model, dxf, drawing, fileName })  model = { meshes:[{positions,indices,name}], faceCount }
@@ -58,6 +63,8 @@ const state = {
   uid: 0,
   partUid: 0,
   toastTimer: 0,
+  globals: null,      // 全部零件默认参数（左侧表单在总览状态下的值）
+  lastHero: null,     // 上一次展示的单件价，用于数字滚动动画
 };
 
 /* ================= 费率存取 ================= */
@@ -184,6 +191,96 @@ function suggestSurfaces(s) {
   return out;
 }
 
+/* ================= 参数作用域：全部默认 + 每零件单独覆盖 ================= */
+const PARAM_KEYS = [
+  'material', 'manualMaterialPrice', 'qty', 'qtyAuto', 'mode', 'tolerance', 'roughness', 'heat',
+  'includeTax', 'surface', 'blankMarginMM', 'thicknessOverride', 'bendsOverride', 'tapCount',
+  'holeCountOverride', 'drillHoleCount', 'rivetCount', 'weldType', 'weldLength', 'weldPoints', 'assemblyMin',
+];
+const eqParam = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+/** 某零件生效参数：默认值 + 该零件单独设置（无零件 = 全部默认） */
+function effectiveParams(part) {
+  return { ...(state.globals || {}), ...((part && part.overrides) || {}) };
+}
+
+/** 该零件单独设置了几项 */
+function overrideCount(part) {
+  return part && part.overrides ? Object.keys(part.overrides).length : 0;
+}
+
+/** 把（当前选中零件 / 全部默认）的生效参数回填到左侧表单 */
+function syncFormFromScope() {
+  const p = activePart();
+  const g = effectiveParams(p);
+  const setVal = (id, v) => { const el = $(id); if (el) el.value = v == null ? '' : String(v); };
+  setVal('in-material', g.material || '');
+  setVal('in-manual-price', g.manualMaterialPrice);
+  setVal('in-qty', g.qty == null ? 1 : g.qty);
+  if ($('in-qty-auto')) $('in-qty-auto').checked = !!g.qtyAuto;
+  setVal('in-mode', g.mode || 'auto');
+  setVal('in-tolerance', g.tolerance || '');
+  setVal('in-roughness', g.roughness || '');
+  setVal('in-heat', g.heat || '');
+  setVal('in-tax', g.includeTax ? '1' : '0');
+  const surf = new Set(g.surface || []);
+  for (const box of document.querySelectorAll('#in-surface input')) box.checked = surf.has(box.value);
+  setVal('in-margin', g.blankMarginMM);
+  setVal('in-thickness', g.thicknessOverride);
+  setVal('in-bends', g.bendsOverride);
+  setVal('in-taps', g.tapCount);
+  setVal('in-holecount', g.holeCountOverride);
+  setVal('in-drillholes', g.drillHoleCount || 0);
+  setVal('in-rivets', g.rivetCount || 0);
+  setVal('in-weldtype', g.weldType || '氩弧焊');
+  setVal('in-weldlen', g.weldLength || 0);
+  setVal('in-weldpts', g.weldPoints || 0);
+  setVal('in-assembly', g.assemblyMin || 0);
+  updateMaterialHint();
+  updateAutoHints();
+  renderScope();
+}
+
+/** 左侧表单被修改：总览 → 写入全部默认值；选中零件 → 只写入该零件的单独设置 */
+function applyFormChange() {
+  const cur = readGlobals();
+  const p = activePart();
+  if (!p) { state.globals = cur; return { scope: 'all', part: null }; }
+  const ov = { ...(p.overrides || {}) };
+  for (const k of PARAM_KEYS) {
+    if (k in cur && eqParam(cur[k], state.globals[k])) delete ov[k];
+    else if (k in cur) ov[k] = cur[k];
+  }
+  p.overrides = ov;
+  return { scope: 'part', part: p };
+}
+
+/** 左侧参数条：当前编辑作用域一目了然 */
+function renderScope() {
+  const bar = $('scope-bar');
+  if (!bar) return;
+  const title = $('scope-title'), sub = $('scope-sub'), reset = $('btn-scope-reset'), hint = $('calc-hint');
+  const p = activePart();
+  bar.classList.toggle('on-part', !!p);
+  if (p) {
+    const n = overrideCount(p);
+    title.textContent = `当前零件：${p.name}`;
+    sub.textContent = n
+      ? `已单独设置 ${n} 项 · 修改只影响这个零件`
+      : '修改只影响这个零件，其他零件保持不变';
+    reset.hidden = !n;
+    if (hint) hint.textContent = `只重算「${p.name}」`;
+  } else {
+    const withOv = state.parts.filter((x) => overrideCount(x)).length;
+    title.textContent = '全部零件 · 默认参数';
+    sub.textContent = withOv
+      ? `修改应用到未单独设参的零件（${withOv} 个零件有单独设置，不受影响）`
+      : '修改会应用到全部零件';
+    reset.hidden = true;
+    if (hint) hint.textContent = '修改参数后自动重算全部零件';
+  }
+}
+
 /** 每个零件：全局手动覆盖 > 图纸识别建议 > 默认值 */
 function buildPartInput(part, g) {
   const f = part.features || {};
@@ -238,7 +335,7 @@ function recalcPart(part, g) {
   const f = part.features;
   if (!f || (!f.has3d && !f.hasDxf)) { part.result = null; part.quoteError = null; return; }
   try {
-    const input = buildPartInput(part, g || readGlobals());
+    const input = buildPartInput(part, g || effectiveParams(part));
     part.result = quoteWithRoutes({
       features: f, input, rates: state.rates, market: state.market, preferredRoute: part.routeChoice,
     });
@@ -254,13 +351,19 @@ function recalcPart(part, g) {
 }
 
 function recalcAll(render = true) {
-  const g = readGlobals();
-  for (const p of state.parts) recalcPart(p, g);
-  if (render) { renderResult(); renderPartList(); updateAutoHints(); }
+  for (const p of state.parts) recalcPart(p);
+  if (render) { renderResult(); renderPartList(); updateAutoHints(); renderScope(); }
+}
+
+/** 表单输入 → 落进当前作用域（全部 / 该零件）→ 只重算受影响的零件 */
+function recalcFromForm(render = true) {
+  const { part } = applyFormChange();
+  if (part) recalcPart(part); else for (const p of state.parts) recalcPart(p);
+  if (render) { renderResult(); renderPartList(); updateAutoHints(); renderScope(); }
 }
 
 let recalcTimer = 0;
-function scheduleRecalc() { clearTimeout(recalcTimer); recalcTimer = setTimeout(() => recalcAll(true), 180); }
+function scheduleRecalc() { clearTimeout(recalcTimer); recalcTimer = setTimeout(() => recalcFromForm(true), 180); }
 
 /* ================= 文件解析 ================= */
 function decodeText(buf) {
@@ -284,6 +387,7 @@ function createPart(key, name) {
     model: null, dxf: null, drawing: null,
     features: null, result: null, quoteError: null,
     routeChoice: null,
+    overrides: {},
   };
 }
 function partById(id) { return state.parts.find((p) => p.id === id) || null; }
@@ -436,6 +540,7 @@ function renderPartList() {
     } else {
       tags.push('<span class="mini-tag tag-warn">无可用模型/图纸</span>');
     }
+    if (overrideCount(p)) tags.push(`<span class="mini-tag tag-custom">单独设参 ${overrideCount(p)}</span>`);
 
     return `<div class="part-card ${state.activeId === p.id ? 'active' : ''}" data-part-id="${p.id}" role="button" tabindex="0" aria-label="查看零件 ${esc(p.name)} 的报价">
       <div class="pc-top">
@@ -493,22 +598,97 @@ function renderResult() {
     if (state.activeId != null) state.activeId = null;
     empty.hidden = false; body.hidden = true; body.innerHTML = '';
     updateParseStatus();
+    renderScope();
     return;
   }
   if (state.activeId != null && !partById(state.activeId)) state.activeId = null;
   empty.hidden = true; body.hidden = false;
   body.innerHTML = renderSwitchBar()
-    + (state.activeId == null ? renderOverview() : renderPartDetail(partById(state.activeId)));
+    + `<div class="view-body">${state.activeId == null ? renderOverview() : renderPartDetail(partById(state.activeId))}</div>`;
+  positionThumbs();
+  revealActivePill();
+  animateHeroPrice();
   updateAutoHints();
+  renderScope();
 }
 
 function renderSwitchBar() {
   const pills = [`<button type="button" class="view-pill ${state.activeId == null ? 'active' : ''}" data-view="overview" aria-pressed="${state.activeId == null}">全部总览 <span class="vc">${state.parts.length}</span></button>`];
   state.parts.forEach((p, i) => {
     const v = p.result ? `¥${num(p.result.price.unit)}` : '—';
-    pills.push(`<button type="button" class="view-pill ${state.activeId === p.id ? 'active' : ''}" data-part-id="${p.id}" title="${esc(p.name)}" aria-pressed="${state.activeId === p.id}">${i + 1}. ${esc(p.name)} <span class="vc">${v}</span></button>`);
+    pills.push(`<button type="button" class="view-pill ${state.activeId === p.id ? 'active' : ''}" data-part-id="${p.id}" title="${esc(p.name)}" aria-pressed="${state.activeId === p.id}">${i + 1}. ${esc(p.name)} <span class="vc">${v}</span>${overrideCount(p) ? '<span class="vdot" title="该零件有单独设置的参数"></span>' : ''}</button>`);
   });
-  return `<div class="switch-bar" role="group" aria-label="零件切换">${pills.join('')}</div>`;
+  return `<div class="switch-bar" role="group" aria-label="零件切换"><span class="seg-thumb" aria-hidden="true"></span>${pills.join('')}</div>`;
+}
+
+/** 分段控件滑块：跟着激活项滑动（tabs 与零件切换条） */
+function positionThumbs() {
+  const body = $('result-body');
+  if (!body) return;
+  for (const sel of ['.switch-bar', '.tabs']) {
+    const host = body.querySelector(sel);
+    if (!host) continue;
+    const thumb = host.querySelector(':scope > .seg-thumb');
+    const act = host.querySelector(sel === '.tabs' ? '.tab.active' : '.view-pill.active');
+    if (!thumb) continue;
+    if (!act || !act.offsetWidth) { thumb.style.opacity = '0'; continue; }
+    thumb.style.opacity = '1';
+    thumb.style.width = act.offsetWidth + 'px';
+    thumb.style.transform = `translateX(${act.offsetLeft}px)`;
+  }
+}
+
+function revealActivePill() {
+  const bar = $('result-body') && $('result-body').querySelector('.switch-bar');
+  const act = bar && bar.querySelector('.view-pill.active');
+  if (!act || !bar.scrollWidth || bar.scrollWidth <= bar.clientWidth + 2) return;
+  const l = act.offsetLeft - 16, r = act.offsetLeft + act.offsetWidth + 16;
+  if (l < bar.scrollLeft) bar.scrollTo({ left: Math.max(0, l), behavior: 'smooth' });
+  else if (r > bar.scrollLeft + bar.clientWidth) bar.scrollTo({ left: r - bar.clientWidth, behavior: 'smooth' });
+}
+
+/** 单件价数字滚动：同一零件切换参数/路线时从旧值过渡到新值 */
+function animateHeroPrice() {
+  const el = document.querySelector('#result-body .hero-price');
+  const p = activePart();
+  if (!el || !p) { state.lastHero = null; return; }
+  const pv = el.querySelector('.pv');
+  const target = Number(el.dataset.price);
+  if (!pv || !Number.isFinite(target)) { state.lastHero = null; return; }
+  const key = 'p' + p.id;
+  const prev = state.lastHero && state.lastHero.key === key ? state.lastHero.val : null;
+  state.lastHero = { key, val: target };
+  const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (prev == null || prev === target || reduce) { pv.textContent = num(target); return; }
+  const from = prev, t0 = performance.now(), dur = 420;
+  const ease = (t) => 1 - Math.pow(1 - t, 3);
+  pv.textContent = num(from);
+  const step = (now) => {
+    if (!el.isConnected) return;
+    const t = Math.min(1, (now - t0) / dur);
+    pv.textContent = num(from + (target - from) * ease(t));
+    if (t < 1) requestAnimationFrame(step); else pv.textContent = num(target);
+  };
+  requestAnimationFrame(step);
+}
+
+/** 就地切换明细 tab（不重排整页，保留滚动位置，滑块与面板动效） */
+function switchTab(k) {
+  state.tab = k;
+  const body = $('result-body');
+  if (!body) return;
+  for (const b of body.querySelectorAll('.tabs .tab[data-tab]')) {
+    const on = b.dataset.tab === k;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', on ? 'true' : 'false');
+  }
+  for (const p of body.querySelectorAll('.tab-panel[data-panel]')) {
+    const on = p.dataset.panel === k;
+    p.hidden = !on;
+    p.classList.toggle('panel-in', false);
+    if (on) { void p.offsetWidth; p.classList.add('panel-in'); }
+  }
+  positionThumbs();
 }
 
 function partBlockedReason(p) {
@@ -595,6 +775,7 @@ function detailSub(part) {
   if (r) bits.push(`${r.mode === 'sheet' ? '钣金' : '机加工'} · ${routeName(r)} · ${int(r.qty)} 件`);
   else if (part.files.some((x) => x.status === 'parsing')) bits.push('解析中…');
   else bits.push('暂无法核价');
+  bits.push(overrideCount(part) ? `单独设参 ${overrideCount(part)} 项` : '参数跟随默认');
   return bits.join(' · ');
 }
 
@@ -625,7 +806,7 @@ function renderPartDetail(part) {
 
   const r = part.result, f = part.features;
   if (!r) return head + renderPartEmpty(part);
-  return head + renderSummary(r, f) + renderTabsHtml(r) + renderPanels(r, f, part);
+  return head + renderSummary(r, f, part) + renderTabsHtml(r) + renderPanels(r, f, part);
 }
 
 function renderPartEmpty(part) {
@@ -644,7 +825,7 @@ function renderPartEmpty(part) {
 }
 
 /* ================= 报价摘要（单零件） ================= */
-function renderSummary(r, f) {
+function renderSummary(r, f, part) {
   const p = r.price, mat = r.material, m = r.materialDetail || {};
   const route = (r.routes || []).find((x) => x.key === r.chosenRoute) || {};
   const massKg = r.mode === 'sheet' ? (m.mass || 0) : (f.volume * mat.density) / 1e6;
@@ -666,6 +847,10 @@ function renderSummary(r, f) {
   if (p.minApplied) badges.push(`<span class="badge b-warn">最低起订 ${int(state.rates.overhead.minOrder)} 元已生效</span>`);
   if (p.smallBatch) badges.push(`<span class="badge">小批量加价 ${Math.round(state.rates.overhead.smallBatchMarkup * 100)}%</span>`);
   if (p.discount !== 1) badges.push(`<span class="badge">批量折扣 ×${p.discount}</span>`);
+  const ovN = overrideCount(part);
+  badges.push(ovN
+    ? `<span class="badge b-custom">单独设参 ${ovN} 项</span>`
+    : `<span class="badge b-soft">参数跟随默认</span>`);
 
   const surfAmt = (r.surface || []).reduce((s, x) => s + x.amount, 0);
   const featBits = [];
@@ -682,7 +867,7 @@ function renderSummary(r, f) {
   <div class="hero">
     <div class="hero-main">
       <div class="hero-label">单件报价（${p.includeTax ? '含税' : '未税'}）</div>
-      <div class="hero-price"><span class="cur">¥</span>${num(p.unit)}</div>
+      <div class="hero-price" data-price="${Number(p.unit)}"><span class="cur">¥</span><span class="pv">${num(p.unit)}</span></div>
       <div class="hero-sub">整单 ${r.qty} 件 · 含税合计 <b>¥${num(p.totalInclTax)}</b> · 未税合计 ¥${num(p.totalExclTax)}</div>
       <div class="hero-range">估算区间 ¥${num(p.low)} – ¥${num(p.high)}<small>（±${Math.round(p.uncertainty * 100)}%）</small></div>
       <div class="badges">${badges.join('')}</div>
@@ -715,10 +900,10 @@ function renderSummary(r, f) {
 
 function renderTabsHtml(r) {
   return `<div class="tabs-bar">
-    <div class="tabs">${TABS.map(([k, label]) =>
-      `<button type="button" class="tab ${state.tab === k ? 'active' : ''}" data-tab="${k}">${label}${k === 'assume' && (r.gaps || []).length ? ` <span class="cnt">${r.gaps.length}</span>` : ''}</button>`
+    <div class="tabs" role="tablist" aria-label="报价明细"><span class="seg-thumb" aria-hidden="true"></span>${TABS.map(([k, label]) =>
+      `<button type="button" role="tab" aria-selected="${state.tab === k}" class="tab ${state.tab === k ? 'active' : ''}" data-tab="${k}">${label}${k === 'assume' && (r.gaps || []).length ? ` <span class="cnt">${r.gaps.length}</span>` : ''}</button>`
     ).join('')}</div>
-    <button type="button" class="btn ghost small" id="btn-export-csv">导出明细 CSV</button>
+    <button type="button" class="btn ghost small" id="btn-export-csv">导出 CSV</button>
   </div>`;
 }
 
@@ -1178,17 +1363,18 @@ function updateAutoHints() {
   const el = $('surface-hint');
   if (!el) return;
   const p = activePart();
-  const g = readGlobals();
+  const g = effectiveParams(p);
+  const who = p ? `当前零件「${esc(p.name)}」` : '全部零件';
   const bits = [];
   if (!g.surface.length && p && p.features) {
     const s = p.features.suggest || {};
     const surf = suggestSurfaces(s.surface);
-    if (surf.length) bits.push(`当前零件「${p.name}」自动识别：${surf.join('、')}`);
-    else bits.push(`当前零件「${p.name}」未识别到图纸表面处理；未勾选 = 无 / 按图纸`);
+    if (surf.length) bits.push(`${who} 自动识别：${surf.join('、')}`);
+    else bits.push(`${who} 未识别到图纸表面处理；未勾选 = 无 / 按图纸`);
   } else if (!g.surface.length) {
     bits.push('未勾选 = 按各零件图纸自动识别；勾选 = 对全部零件强制覆盖');
   } else {
-    bits.push(`已手动勾选：${g.surface.join('、')}（覆盖全部零件的图纸识别）`);
+    bits.push(`已勾选：${g.surface.join('、')}（${p ? '只对当前零件生效，未勾选时按图纸' : '覆盖全部零件的图纸识别'}）`);
   }
   if (p && p.features) {
     const s = p.features.suggest || {};
@@ -1199,6 +1385,7 @@ function updateAutoHints() {
     if (!g.roughness && s.roughness && RA_LIST.includes(s.roughness)) auto.push(`粗糙度 ${s.roughness}`);
     if (!g.tolerance && s.tolerance && TOL_LIST.includes(s.tolerance)) auto.push(`公差 ${s.tolerance}`);
     if (auto.length) bits.push('｜' + esc(auto.join(' · ')));
+    if (overrideCount(p)) bits.push(`｜<b class="ov-note">该零件有 ${overrideCount(p)} 项单独设置，其余跟随默认</b>`);
   }
   el.innerHTML = bits.join(' ');
 }
@@ -1215,6 +1402,8 @@ async function loadDemo() {
     if (!files.length) { showToast('示例文件不可用（samples/ 未找到）', 'error'); return; }
     // 清空当前内容，载入确定性的示例
     state.files = []; state.parts = []; state.badFiles = []; state.activeId = null;
+    state.lastHero = null;
+    syncFormFromScope();
     renderInvalidFiles(); renderPartList(); updateParseStatus(); renderResult();
     await handleFiles(files);
     showToast(`已载入示例：${state.parts.length} 个零件（STEP 机加块 + STL 安装板 + DXF 钣金件）`);
@@ -1241,6 +1430,7 @@ function removeFile(fileId) {
     }
   }
   renderPartList(); updateParseStatus(); renderResult();
+  syncFormFromScope();
 }
 function removeBadFile(id) {
   state.badFiles = state.badFiles.filter((b) => b.id !== id);
@@ -1249,9 +1439,26 @@ function removeBadFile(id) {
 
 function selectPart(id) {
   if (id != null && !partById(id)) return;
+  clearTimeout(recalcTimer);
+  applyFormChange();          // 把当前表单值先落到旧作用域，避免输入防抖丢失
+  const changed = id !== state.activeId;
   state.activeId = id;
+  if (changed) { state.tab = 'breakdown'; state.lastHero = null; }
+  syncFormFromScope();
   renderResult();
   renderPartList();
+}
+
+/** 清除当前零件的单独设置，回到全部默认参数 */
+function resetScopeOverrides() {
+  const p = activePart();
+  if (!p) return;
+  p.overrides = {};
+  syncFormFromScope();
+  recalcPart(p);
+  renderResult();
+  renderPartList();
+  showToast(`已恢复「${p.name}」的默认参数`);
 }
 
 /** 重命名零件；若新名字与其他零件同名，则把当前零件的文件并入那个零件 */
@@ -1270,14 +1477,17 @@ function renamePart(id) {
     for (const f of part.files) { f.partId = other.id; other.files.push(f); }
     state.parts.splice(state.parts.indexOf(part), 1);
     if (state.activeId === part.id) state.activeId = other.id;
+    state.lastHero = null;
     derivePart(other);
     recalcPart(other);
+    syncFormFromScope();
     renderPartList(); updateParseStatus(); renderResult();
     showToast(`已合并「${part.name}」→「${other.name}」（${other.files.length} 个文件）`);
   } else {
     part.key = key;
     part.name = newName;
     recalcPart(part);
+    syncFormFromScope();
     renderPartList(); renderResult();
     showToast(`已重命名为「${newName}」`);
   }
@@ -1328,13 +1538,18 @@ function bindEvents() {
   });
   panel.addEventListener('change', (e) => {
     const t = e.target;
-    if (t.matches('#in-surface input') || t.id === 'in-qty-auto') { recalcAll(true); return; }
+    if (t.matches('#in-surface input') || t.id === 'in-qty-auto') { recalcFromForm(true); return; }
     if (!t.id) return;
     if (t.id === 'in-material') updateMaterialHint();
-    recalcAll(true);
+    recalcFromForm(true);
   });
 
-  $('btn-calc').addEventListener('click', () => { recalcAll(true); showToast('已按当前参数重算全部零件'); });
+  $('btn-calc').addEventListener('click', () => {
+    recalcFromForm(true);
+    const p = activePart();
+    showToast(p ? `已按当前参数重算「${p.name}」` : '已按当前参数重算全部零件');
+  });
+  $('btn-scope-reset').addEventListener('click', resetScopeOverrides);
   $('btn-demo').addEventListener('click', loadDemo);
 
   // 右侧：结果区委托（切换条 / 总览行 / tabs / 路线 / 按钮）
@@ -1346,7 +1561,7 @@ function bindEvents() {
     if (viewBtn) { selectPart(null); return; }
 
     const delTab = e.target.closest('[data-tab]');
-    if (delTab && !delTab.matches('[data-part-id]')) { state.tab = delTab.dataset.tab; renderResult(); return; }
+    if (delTab && !delTab.matches('[data-part-id]')) { switchTab(delTab.dataset.tab); return; }
 
     const routeBtn = e.target.closest('[data-route]');
     if (routeBtn) {
@@ -1427,17 +1642,22 @@ function bindEvents() {
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
     if (!$('rates-modal').hidden) closeRates();
-    if (!$('help-modal').hidden) { $('help-modal').hidden = true; document.body.classList.remove('modal-open'); }
+      if (!$('help-modal').hidden) { $('help-modal').hidden = true; document.body.classList.remove('modal-open'); }
   });
+
+  window.addEventListener('resize', () => positionThumbs());
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => positionThumbs()).catch(() => {});
 }
 
 /* ================= 启动 ================= */
 function boot() {
   initControls();
+  state.globals = readGlobals();
   bindEvents();
   renderPartList();
   updateParseStatus();
   renderInvalidFiles();
+  renderScope();
   renderResult();
   initMarket();
 }

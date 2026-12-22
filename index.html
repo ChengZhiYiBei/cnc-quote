@@ -56,7 +56,15 @@
 
     <div class="sec-head">
       <h2><span class="step">2</span>报价参数</h2>
-      <span class="panel-hint">全部零件共用；「自动」按各零件图纸识别</span>
+      <span class="panel-hint">选中零件时只改该零件；总览时改全部默认值</span>
+    </div>
+    <div id="scope-bar" class="scope-bar" role="status" aria-live="polite">
+      <span class="scope-dot" aria-hidden="true"></span>
+      <div class="scope-text">
+        <div id="scope-title" class="scope-title">全部零件 · 默认参数</div>
+        <div id="scope-sub" class="scope-sub">修改将应用到所有未单独设参的零件</div>
+      </div>
+      <button id="btn-scope-reset" class="btn ghost small" type="button" hidden>恢复默认</button>
     </div>
     <div class="form">
       <label class="field">
@@ -109,7 +117,7 @@
     </div>
 
     <details class="adv" id="adv">
-      <summary>高级参数（钣金 / 焊接 / 全局手动覆盖）</summary>
+      <summary>高级参数（钣金 / 焊接 / 覆盖项）</summary>
       <div class="form">
         <label class="field">
           <span>板厚 <small>mm（留空=自动）</small></span>
@@ -164,8 +172,8 @@
     </details>
 
     <div class="calc-row">
-      <button id="btn-calc" class="btn primary" type="button">重新计算全部零件</button>
-      <span class="hint">修改参数后自动重算</span>
+      <button id="btn-calc" class="btn primary" type="button">立即重新计算</button>
+      <span id="calc-hint" class="hint">修改参数后自动重算</span>
     </div>
 
     <details class="market-box" id="market-box">
@@ -236,7 +244,7 @@
       <h4>每个零件的识别与报价</h4>
       <ol>
         <li>几何以 3D 模型为准；孔 / 折弯 / 螺纹 / 板厚 / 切割长度由 DXF 与图纸文字补充；图纸文字里的材料、数量、表面处理等会按零件自动采用（左侧参数保持「自动」时）。</li>
-        <li>左侧「报价参数」是<b>全部零件共用的默认值 / 手动覆盖</b>：选「自动」= 按各零件图纸识别，未识别的用默认值；选具体值 = 强制应用到全部零件。手动勾选表面处理会覆盖图纸识别。</li>
+        <li>左侧「报价参数」默认是<b>全部零件的默认值</b>（在「全部总览」视图下修改）；<b>选中某个零件后</b>，左侧参数只作用于该零件（参数条会变成蓝色并写明零件名），可为不同零件设置不同数量 / 材料 / 表面处理，互不影响。参数条上的「恢复默认」可清除该零件的单独设置。</li>
         <li>每个零件可独立切换工艺路线（成本明细 / 工序列表 / 工艺路线对比 / 批量价格 / 假设与待确认）。</li>
         <li>打印 / 导出 PDF：在总览时输出批量汇总单，在某零件明细时输出该零件报价单；CSV 同理（明细 CSV 与汇总 CSV）。</li>
       </ol>
