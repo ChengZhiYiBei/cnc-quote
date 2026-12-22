@@ -26,6 +26,8 @@ import { parseSTL, parseOBJ, parse3MF } from '../core/parsers/mesh.js';
 import { parseCAD } from '../core/parsers/cad.js';
 import { parseDXF } from '../core/parsers/dxf.js';
 import { extractPdfText, extractDrawingInfo } from '../core/parsers/drawing.js';
+import { createViewer3D } from './viewer3d.js';
+import { createPdfView, evictPdfCache } from './pdfview.js';
 
 /* ================= 基础工具 ================= */
 const $ = (id) => document.getElementById(id);
@@ -65,6 +67,7 @@ const state = {
   toastTimer: 0,
   globals: null,      // 全部零件默认参数（左侧表单在总览状态下的值）
   lastHero: null,     // 上一次展示的单件价，用于数字滚动动画
+  pvChoice: null,     // 预览选择：{ partId, modelId?, pdfId? }（多份 3D / PDF 时手动切换）
 };
 
 /* ================= 费率存取 ================= */
@@ -444,6 +447,7 @@ async function handleFiles(fileList) {
         if (texts.trim()) item.drawing = extractDrawingInfo(texts);
         item.info = `圆 ${item.dxf.circles.length} · 折线 ${item.dxf.polylines.length} · 文字 ${item.dxf.texts.length}`;
       } else if (kind === 'pdf') {
+        item.pdfBytes = new Uint8Array(buf.slice(0)); // 保留原始字节供图纸预览（原件不被 pdf.js 转移）
         const text = await extractPdfText(buf);
         item.drawing = extractDrawingInfo(text);
         item.info = text.trim()
@@ -596,6 +600,7 @@ function renderResult() {
   const empty = $('empty-state'), body = $('result-body');
   if (!state.parts.length) {
     if (state.activeId != null) state.activeId = null;
+    destroyPreview(); state.pvChoice = null;
     empty.hidden = false; body.hidden = true; body.innerHTML = '';
     updateParseStatus();
     renderScope();
@@ -605,6 +610,7 @@ function renderResult() {
   empty.hidden = true; body.hidden = false;
   body.innerHTML = renderSwitchBar()
     + `<div class="view-body">${state.activeId == null ? renderOverview() : renderPartDetail(partById(state.activeId))}</div>`;
+  mountPreview(body.querySelector('#preview-slot'));
   positionThumbs();
   revealActivePill();
   animateHeroPrice();
@@ -785,6 +791,208 @@ function fileTagHTML(f) {
   return `<span class="filetag" title="${esc(f.name)}${tail ? ' ' + esc(tail) : ''}"><i class="ft-dot ${dot}"></i><span>${esc(f.name)}${esc(tail)}</span></span>`;
 }
 
+/* ================= 零件详情：3D 模型 / PDF 图纸预览 ================= */
+const preview = { key: '', grid: null, cleanups: [] };
+
+function previewSources(part) {
+  const models = [];
+  const pdfs = [];
+  let parsing = false;
+  for (const f of part.files) {
+    if (f.status === 'parsing') parsing = true;
+    if (f.status !== 'ok') continue;
+    if (f.kind === 'pdf' && f.pdfBytes && f.pdfBytes.length) pdfs.push(f);
+    else if (f.model && f.model.meshes && f.model.meshes.length) models.push(f);
+  }
+  return { models, pdfs, parsing };
+}
+
+function pvPickId(kind, part) {
+  const c = state.pvChoice;
+  if (!c || c.partId !== part.id) return null;
+  return kind === 'model' ? c.modelId || null : c.pdfId || null;
+}
+
+function pvResolve(list, wanted) {
+  if (wanted) { const hit = list.find((f) => f.id === wanted); if (hit) return hit; }
+  return list[0] || null;
+}
+
+function pvKey(part) {
+  return part.id + '|' + part.files.map((f) => f.id + ':' + f.status + ':' + (f.pdfBytes ? 1 : 0)).join(',')
+    + '|' + (pvPickId('model', part) || '') + '|' + (pvPickId('pdf', part) || '');
+}
+
+function fmtCount(n) {
+  return Number(n || 0).toLocaleString('en-US');
+}
+
+function pvSelectHTML(kind, list, chosen) {
+  if (list.length < 2) return '';
+  return `<select class="pv-select" data-pv-pick="${kind}" aria-label="${kind === 'model' ? '选择 3D 模型文件' : '选择 PDF 图纸文件'}">
+    ${list.map((f) => `<option value="${f.id}" ${f.id === chosen.id ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}
+  </select>`;
+}
+
+function buildPreview(part) {
+  const { models, pdfs, parsing } = previewSources(part);
+  const grid = document.createElement('div');
+  grid.className = 'preview-grid';
+  grid.dataset.previewPart = String(part.id);
+
+  if (!models.length && !pdfs.length) {
+    grid.classList.add('single');
+    grid.innerHTML = parsing
+      ? '<div class="pv-card pv-note"><div class="pv-loading"><span class="spin" aria-hidden="true"></span>正在解析模型与图纸，预览稍后自动出现…</div></div>'
+      : '<div class="pv-card pv-note"><div class="pv-kicker">3D / 图纸预览</div><div class="pv-note-text">该零件没有可预览的 3D 模型或 PDF 图纸（STEP / STP / IGES / BREP / STL / OBJ / 3MF，或 PDF 图纸）。</div></div>';
+    return grid;
+  }
+
+  grid.classList.add(models.length && pdfs.length ? 'two' : 'single');
+  const model = pvResolve(models, pvPickId('model', part));
+  const pdf = pvResolve(pdfs, pvPickId('pdf', part));
+  let html = '';
+  if (model) {
+    html += `<article class="pv-card pv-card-3d">
+      <header class="pv-head">
+        <div class="pv-titles">
+          <div class="pv-kicker">3D 模型</div>
+          <div class="pv-file" title="${esc(model.name)}">${esc(model.name)}</div>
+        </div>
+        <div class="pv-tools">
+          ${pvSelectHTML('model', models, model)}
+          <button type="button" class="pv-btn" data-pv-act="wire" aria-pressed="false">线框</button>
+          <button type="button" class="pv-btn" data-pv-act="rotate" aria-pressed="false">自动旋转</button>
+          <button type="button" class="pv-btn" data-pv-act="reset">复位</button>
+        </div>
+      </header>
+      <div class="pv-stage pv-stage-3d" data-pv-stage="3d"></div>
+      <footer class="pv-foot">
+        <span class="pv-hint">拖动旋转 · 滚轮缩放 · 右键拖动平移 · 双击复位</span>
+        <span class="pv-meta" data-pv-meta="3d"></span>
+      </footer>
+    </article>`;
+  }
+  if (pdf) {
+    html += `<article class="pv-card pv-card-pdf">
+      <header class="pv-head">
+        <div class="pv-titles">
+          <div class="pv-kicker">PDF 图纸</div>
+          <div class="pv-file" title="${esc(pdf.name)}">${esc(pdf.name)}</div>
+        </div>
+        <div class="pv-tools">
+          ${pvSelectHTML('pdf', pdfs, pdf)}
+          <button type="button" class="pv-btn" data-pv-act="expand">放大查看</button>
+        </div>
+      </header>
+      <div class="pv-stage pv-stage-pdf" data-pv-stage="pdf"></div>
+      <footer class="pv-foot">
+        <span class="pv-pager">
+          <button type="button" class="pv-pg" data-pv-pdf="prev" aria-label="上一页" disabled>‹</button>
+          <span class="pv-pageno" data-pv-pdf-label>加载中…</span>
+          <button type="button" class="pv-pg" data-pv-pdf="next" aria-label="下一页" disabled>›</button>
+        </span>
+        <span class="pv-hint">点击「放大查看」可全屏翻阅图纸</span>
+      </footer>
+    </article>`;
+  }
+  grid.innerHTML = html;
+  return grid;
+}
+
+function wirePreview(grid, part) {
+  const cleanups = [];
+  const pick = (kind, id) => {
+    state.pvChoice = { ...(state.pvChoice && state.pvChoice.partId === part.id ? state.pvChoice : { partId: part.id }), [kind + 'Id']: id };
+    destroyPreview();
+    renderResult();
+  };
+  const modelSel = grid.querySelector('[data-pv-pick="model"]');
+  const pdfSel = grid.querySelector('[data-pv-pick="pdf"]');
+  if (modelSel) modelSel.addEventListener('change', () => pick('model', Number(modelSel.value)));
+  if (pdfSel) pdfSel.addEventListener('change', () => pick('pdf', Number(pdfSel.value)));
+
+  const stage3d = grid.querySelector('[data-pv-stage="3d"]');
+  if (stage3d) {
+    const file = pvResolve(previewSources(part).models, pvPickId('model', part));
+    if (file) {
+      const viewer = createViewer3D(stage3d, file.model, { label: file.name });
+      const meta = grid.querySelector('[data-pv-meta="3d"]');
+      if (viewer.engine === 'none') {
+        if (meta) meta.textContent = '该模型没有可显示的三角网格';
+      } else {
+        const st = viewer.stats || {};
+        if (meta) meta.textContent = `${fmtCount(st.tris)} 三角面 · ${st.meshes || 1} 个网格${viewer.engine === 'canvas2d' ? ' · 兼容渲染' : ''}`;
+        const btnWire = grid.querySelector('[data-pv-act="wire"]');
+        const btnRot = grid.querySelector('[data-pv-act="rotate"]');
+        const btnReset = grid.querySelector('[data-pv-act="reset"]');
+        if (btnWire) btnWire.addEventListener('click', () => {
+          const on = btnWire.getAttribute('aria-pressed') !== 'true';
+          btnWire.setAttribute('aria-pressed', String(on));
+          viewer.setWireframe(on);
+        });
+        if (btnRot) btnRot.addEventListener('click', () => {
+          const on = btnRot.getAttribute('aria-pressed') !== 'true';
+          btnRot.setAttribute('aria-pressed', String(on));
+          viewer.setAutoRotate(on);
+        });
+        if (btnReset) btnReset.addEventListener('click', () => viewer.reset());
+      }
+      cleanups.push(() => viewer.destroy());
+    }
+  }
+
+  const stagePdf = grid.querySelector('[data-pv-stage="pdf"]');
+  if (stagePdf) {
+    const file = pvResolve(previewSources(part).pdfs, pvPickId('pdf', part));
+    if (file) {
+      const label = grid.querySelector('[data-pv-pdf-label]');
+      const prev = grid.querySelector('[data-pv-pdf="prev"]');
+      const next = grid.querySelector('[data-pv-pdf="next"]');
+      const view = createPdfView(stagePdf, file.pdfBytes, {
+        cacheKey: 'f' + file.id,
+        fileName: file.name,
+        onInfo: (info) => {
+          if (label) label.textContent = info.pages ? `${info.page} / ${info.pages}` : '加载中…';
+          if (prev) prev.disabled = !info.ready || info.page <= 1;
+          if (next) next.disabled = !info.ready || info.page >= info.pages;
+        },
+      });
+      if (prev) prev.addEventListener('click', () => view.prev());
+      if (next) next.addEventListener('click', () => view.next());
+      const expand = grid.querySelector('[data-pv-act="expand"]');
+      if (expand) expand.addEventListener('click', () => view.openLightbox());
+      cleanups.push(() => view.destroy());
+    }
+  }
+  return cleanups;
+}
+
+function destroyPreview() {
+  for (const fn of preview.cleanups) { try { fn(); } catch { /* ignore */ } }
+  preview.cleanups = [];
+  if (preview.grid && preview.grid.parentNode) preview.grid.parentNode.removeChild(preview.grid);
+  preview.grid = null;
+  preview.key = '';
+}
+
+function mountPreview(slot) {
+  if (!slot) { destroyPreview(); return; }
+  const part = state.activeId == null ? null : partById(state.activeId);
+  if (!part) { destroyPreview(); return; }
+  const key = pvKey(part);
+  if (preview.key === key && preview.grid) {
+    if (preview.grid.parentNode !== slot) slot.appendChild(preview.grid);
+    return;
+  }
+  destroyPreview();
+  const grid = buildPreview(part);
+  slot.appendChild(grid);
+  preview.key = key;
+  preview.grid = grid;
+  preview.cleanups = wirePreview(grid, part);
+}
+
 function renderPartDetail(part) {
   const idx = state.parts.indexOf(part);
   const head = `<div class="detail-head">
@@ -804,9 +1012,10 @@ function renderPartDetail(part) {
     </div>
   </div>`;
 
+  const slot = '<div id="preview-slot" class="preview-slot"></div>';
   const r = part.result, f = part.features;
-  if (!r) return head + renderPartEmpty(part);
-  return head + renderSummary(r, f, part) + renderTabsHtml(r) + renderPanels(r, f, part);
+  if (!r) return head + slot + renderPartEmpty(part);
+  return head + slot + renderSummary(r, f, part) + renderTabsHtml(r) + renderPanels(r, f, part);
 }
 
 function renderPartEmpty(part) {
@@ -1401,7 +1610,10 @@ async function loadDemo() {
     }
     if (!files.length) { showToast('示例文件不可用（samples/ 未找到）', 'error'); return; }
     // 清空当前内容，载入确定性的示例
+    if (state.parts.length) for (const p of state.parts) for (const f of p.files) if (f.kind === 'pdf') evictPdfCache('f' + f.id);
+    destroyPreview();
     state.files = []; state.parts = []; state.badFiles = []; state.activeId = null;
+    state.pvChoice = null;
     state.lastHero = null;
     syncFormFromScope();
     renderInvalidFiles(); renderPartList(); updateParseStatus(); renderResult();
@@ -1418,6 +1630,7 @@ function removeFile(fileId) {
   if (idx < 0) return;
   const item = state.files[idx];
   state.files.splice(idx, 1);
+  if (item.kind === 'pdf') evictPdfCache('f' + fileId);
   const part = partById(item.partId);
   if (part) {
     part.files = part.files.filter((x) => x.id !== fileId);
@@ -1443,7 +1656,7 @@ function selectPart(id) {
   applyFormChange();          // 把当前表单值先落到旧作用域，避免输入防抖丢失
   const changed = id !== state.activeId;
   state.activeId = id;
-  if (changed) { state.tab = 'breakdown'; state.lastHero = null; }
+  if (changed) { state.tab = 'breakdown'; state.lastHero = null; state.pvChoice = null; }
   syncFormFromScope();
   renderResult();
   renderPartList();
