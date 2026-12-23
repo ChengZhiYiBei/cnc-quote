@@ -39,7 +39,7 @@ const numOrNull = (v) => { if (v === '' || v == null) return null; const n = Num
 const clampText = (s, n) => { s = String(s ?? ''); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
 
 const FIELD_LABELS = { material: '材料', roughness: '粗糙度', tolerance: '公差', qty: '数量', surface: '表面处理', heat: '热处理', thickness: '板厚', threads: '螺纹', fits: '配合', notes: '其他', hardness: '硬度' };
-const LS_RATES = 'cnc-quote.rates.v1';
+const LS_RATES = 'cnc-quote.rates.v2';
 const CAD_EXT = { step: 'step', stp: 'step', iges: 'iges', igs: 'iges', brep: 'brep' };
 const MESH_EXT = ['stl', 'obj', '3mf'];
 const DEFAULT_MATERIAL = '45#钢';
@@ -362,11 +362,15 @@ function recalcAll(render = true) {
 function recalcFromForm(render = true) {
   const { part } = applyFormChange();
   if (part) recalcPart(part); else for (const p of state.parts) recalcPart(p);
-  if (render) { renderResult(); renderPartList(); updateAutoHints(); renderScope(); }
+  if (render) {
+    renderResult();
+    if (part) refreshPartCard(part); else renderPartList();
+    updateAutoHints(); renderScope();
+  }
 }
 
 let recalcTimer = 0;
-function scheduleRecalc() { clearTimeout(recalcTimer); recalcTimer = setTimeout(() => recalcFromForm(true), 180); }
+function scheduleRecalc() { clearTimeout(recalcTimer); recalcTimer = setTimeout(() => recalcFromForm(true), 35); }
 
 /* ================= 文件解析 ================= */
 function decodeText(buf) {
@@ -379,6 +383,59 @@ function decodeText(buf) {
 }
 function normalizeModel(m) {
   return { meshes: (m && m.meshes) || [], faceCount: (m && m.faceCount) || 0 };
+}
+
+/* ---- 大网格后台分析：Web Worker 优先，不可用/超时则回退主线程同步分析 ---- */
+const GEO_WORKER_MIN_TRIS = 30000;
+const GEO_WORKER_TIMEOUT_MS = 15000;
+let geoWorkerInst = null;
+let geoMsgSeq = 0;
+const geoPending = new Map();
+
+function getGeoWorker() {
+  if (geoWorkerInst) return geoWorkerInst.dead ? null : geoWorkerInst;
+  if (typeof Worker === 'undefined') return null;
+  try {
+    const w = new Worker(new URL('./analysis-worker.js', import.meta.url), { type: 'module' });
+    w.onmessage = (e) => {
+      const d = e.data || {};
+      const job = geoPending.get(d.id);
+      if (!job) return;
+      geoPending.delete(d.id);
+      clearTimeout(job.timer);
+      if (d.ok) job.resolve(d.parts || []); else job.reject(new Error(d.error || '后台分析失败'));
+    };
+    w.onerror = () => {
+      geoWorkerInst = { dead: true };
+      for (const [, job] of geoPending) { clearTimeout(job.timer); job.reject(new Error('后台分析 Worker 不可用')); }
+      geoPending.clear();
+    };
+    geoWorkerInst = w;
+    return w;
+  } catch {
+    geoWorkerInst = { dead: true };
+    return null;
+  }
+}
+
+/** 网格三角面数达到阈值才走 Worker；返回 null 表示直接在主线程分析 */
+function analyzeMeshesOffThread(meshes) {
+  let tris = 0;
+  for (const m of meshes) tris += m.indices ? Math.floor(m.indices.length / 3) : 0;
+  if (tris < GEO_WORKER_MIN_TRIS) return null;
+  const w = getGeoWorker();
+  if (!w) return null;
+  const id = ++geoMsgSeq;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { geoPending.delete(id); reject(new Error('后台分析超时')); }, GEO_WORKER_TIMEOUT_MS);
+    geoPending.set(id, { resolve, reject, timer });
+    try {
+      w.postMessage({ id, meshes: meshes.map((m) => ({ positions: m.positions, indices: m.indices })) });
+    } catch (err) {
+      clearTimeout(timer); geoPending.delete(id);
+      reject(err);
+    }
+  });
 }
 
 function createPart(key, name) {
@@ -399,6 +456,15 @@ function activePart() { return state.activeId == null ? null : partById(state.ac
 async function handleFiles(fileList) {
   const files = Array.from(fileList || []);
   if (!files.length) return;
+  // 批量上传（>3 个文件）：解析期间节流刷新，结束后统一渲染总览，避免逐文件重建 DOM 造成 O(n²) 卡顿
+  const batch = files.length > 3;
+  let lastPaint = 0;
+  const paintProgress = (force) => {
+    const now = performance.now();
+    if (!force && now - lastPaint < 120) return;
+    lastPaint = now;
+    renderPartList(); updateParseStatus();
+  };
   for (const file of files) {
     const ext = (file.name.split('.').pop() || '').toLowerCase();
     const kind = kindOfExt(ext);
@@ -428,7 +494,7 @@ async function handleFiles(fileList) {
     part.files.push(item);
 
     state.busy++;
-    renderPartList(); updateParseStatus();
+    if (batch) paintProgress(); else { renderPartList(); updateParseStatus(); }
     try {
       const buf = await file.arrayBuffer();
       const t0 = performance.now();
@@ -463,18 +529,24 @@ async function handleFiles(fileList) {
       state.busy--;
     }
     // 文件在解析期间被移除 / 零件被删掉：直接跳过
-    if (!state.parts.includes(part) || !part.files.includes(item)) { renderPartList(); updateParseStatus(); continue; }
+    if (!state.parts.includes(part) || !part.files.includes(item)) {
+      if (batch) paintProgress(); else { renderPartList(); updateParseStatus(); }
+      continue;
+    }
 
-    derivePart(part);
+    await derivePart(part);
     recalcPart(part);
-    renderPartList(); updateParseStatus();
-    if (state.activeId == null || state.activeId === part.id) renderResult();
-    updateAutoHints();
+    if (batch) paintProgress(); else { renderPartList(); updateParseStatus(); }
+    if (state.activeId == null || state.activeId === part.id) { if (!batch) renderResult(); }
+    if (!batch) updateAutoHints();
   }
-  updateParseStatus();
+  if (batch) { renderPartList(); updateParseStatus(); renderResult(); updateAutoHints(); }
+  else updateParseStatus();
 }
 
-function derivePart(part) {
+async function derivePart(part) {
+  const seq = (part._deriveSeq || 0) + 1;
+  part._deriveSeq = seq;
   const models = part.files.filter((f) => f.model && f.model.meshes && f.model.meshes.length).map((f) => f.model);
   part.model = models.length ? {
     meshes: models.flatMap((m) => m.meshes),
@@ -490,9 +562,19 @@ function derivePart(part) {
   part.drawing = drawFiles.length ? drawFiles[0].drawing : null;
 
   const primary = part.files.find((f) => f.model) || dxfFile || drawFiles[0] || part.files[0];
+  // 大网格：先让 Worker 在后台算，主线程把界面刷出来；算完再回填特征
+  let meshParts = null;
+  if (part.model && part.model.meshes.length) {
+    try {
+      const job = analyzeMeshesOffThread(part.model.meshes);
+      if (job) meshParts = await job;
+    } catch { meshParts = null; /* Worker 失败/超时 → 回退主线程同步分析 */ }
+    if (part._deriveSeq !== seq || !state.parts.includes(part)) return; // 已有更新的推导任务
+  }
   part.features = analyzePart({
     model: part.model, dxf: part.dxf, drawing: part.drawing,
     fileName: primary ? primary.name : part.name,
+    meshParts,
   });
   part.error = null;
 }
@@ -510,12 +592,7 @@ function fileStatusText(f) {
   return esc(clampText(f.info || '已解析', 48));
 }
 
-function renderPartList() {
-  const sec = $('part-section'), box = $('part-list');
-  $('part-count').textContent = `${state.parts.length} 个零件`;
-  if (!state.parts.length) { sec.hidden = true; box.innerHTML = ''; return; }
-  sec.hidden = false;
-  box.innerHTML = state.parts.map((p, i) => {
+function partCardHTML(p, i) {
     const [kt, kc] = ['', ''];
     const rows = p.files.map((f) => {
       const [tag, kls] = fileKindTag(f);
@@ -531,6 +608,7 @@ function renderPartList() {
     if (p.result) {
       const r = p.result;
       tags.push(`<span class="mini-tag tag-ok">¥${num(r.price.unit)} /件</span>`);
+      tags.push(`<span class="mini-tag">成本 ¥${num(r.price.costUnit)}</span>`);
       tags.push(`<span class="mini-tag">${r.mode === 'sheet' ? '钣金' : '机加工'} · ${int(r.qty)} 件</span>`);
       tags.push(`<span class="mini-tag">${esc(r.material.name)}</span>`);
       tags.push(`<span class="mini-tag">置信 ${Math.round(r.price.confidence * 100)}%</span>`);
@@ -555,7 +633,35 @@ function renderPartList() {
       <div class="pc-files">${rows}</div>
       <div class="pc-meta">${tags.join('')}</div>
     </div>`;
-  }).join('');
+}
+
+function renderPartList() {
+  const sec = $('part-section'), box = $('part-list');
+  $('part-count').textContent = `${state.parts.length} 个零件`;
+  if (!state.parts.length) { sec.hidden = true; box.innerHTML = ''; return; }
+  sec.hidden = false;
+  box.innerHTML = state.parts.map((p, i) => partCardHTML(p, i)).join('');
+}
+
+/** 只替换一张零件卡片（参数修改后局部刷新，不重建整个清单） */
+function refreshPartCard(part) {
+  const box = $('part-list');
+  if (!box) return;
+  const i = state.parts.indexOf(part);
+  if (i < 0) return;
+  const el = box.querySelector(`.part-card[data-part-id="${part.id}"]`);
+  if (!el) { renderPartList(); return; }
+  const tmp = document.createElement('div');
+  tmp.innerHTML = partCardHTML(part, i);
+  const fresh = tmp.firstElementChild;
+  if (fresh) el.replaceWith(fresh);
+}
+
+/** 选中态切换：只改卡片高亮，不重建清单 DOM */
+function markPartCardsActive() {
+  const box = $('part-list');
+  if (!box) return;
+  for (const c of box.querySelectorAll('.part-card')) c.classList.toggle('active', Number(c.dataset.partId) === state.activeId);
 }
 
 function renderInvalidFiles() {
@@ -610,7 +716,7 @@ function renderResult() {
   empty.hidden = true; body.hidden = false;
   body.innerHTML = renderSwitchBar()
     + `<div class="view-body">${state.activeId == null ? renderOverview() : renderPartDetail(partById(state.activeId))}</div>`;
-  mountPreview(body.querySelector('#preview-slot'));
+  if (state.activeId == null) destroyPreview(); else schedulePreviewMount();
   positionThumbs();
   revealActivePill();
   animateHeroPrice();
@@ -683,6 +789,15 @@ function switchTab(k) {
   state.tab = k;
   const body = $('result-body');
   if (!body) return;
+  // 懒渲染：除当前 tab 外的面板先留空壳，第一次切过去时才生成内容
+  const target = body.querySelector(`.tab-panel[data-panel="${k}"]`);
+  const part = activePart();
+  if (target && !target.childElementCount && part && part.result) {
+    const tmp = document.createElement('div');
+    tmp.innerHTML = renderPanels(part.result, part.features, part);
+    const fresh = tmp.querySelector(`.tab-panel[data-panel="${k}"]`);
+    if (fresh) target.innerHTML = fresh.innerHTML;
+  }
   for (const b of body.querySelectorAll('.tabs .tab[data-tab]')) {
     const on = b.dataset.tab === k;
     b.classList.toggle('active', on);
@@ -711,6 +826,7 @@ function renderOverview() {
   const anyTax = priced.length ? priced[0].result.price.includeTax : true;
   const totalAll = priced.reduce((s, p) => s + p.result.price.total, 0);
   const totalExcl = priced.reduce((s, p) => s + p.result.price.totalExclTax, 0);
+  const costAll = priced.reduce((s, p) => s + p.result.price.costTotal, 0);
   const totalQty = priced.reduce((s, p) => s + p.result.qty, 0);
   const minConf = priced.length ? Math.min(...priced.map((p) => p.result.price.confidence)) : 0;
   const gapTotal = priced.reduce((s, p) => s + (p.result.gaps || []).length, 0);
@@ -723,12 +839,12 @@ function renderOverview() {
       return `<tr data-part-id="${p.id}" tabindex="0" aria-label="查看零件 ${esc(p.name)} 的明细">
         <td class="num">${i + 1}</td>
         <td><div class="ov-name">${esc(p.name)}</div>${filesLine}</td>
-        <td>${r.mode === 'sheet' ? '钣金' : '机加工'}</td>
-        <td>${esc(r.material.name)}</td>
+        <td class="nowrap">${r.mode === 'sheet' ? '钣金' : '机加工'}</td>
+        <td class="nowrap">${esc(r.material.name)}</td>
         <td class="num">${int(r.qty)}</td>
-        <td class="num"><b>¥${num(r.price.unit)}</b><div class="ov-files">未税 ¥${num(r.price.unitExclTax)}</div></td>
-        <td class="num"><b>¥${num(r.price.total)}</b><div class="ov-files">整单未税 ¥${num(r.price.totalExclTax)}</div></td>
-        <td class="num">${Math.round(r.price.confidence * 100)}%${gapN ? `<div class="ov-files">待确认 ${gapN} 项</div>` : ''}</td>
+        <td class="num">¥${num(r.price.costUnit)}<div class="ov-files">材 ${num(r.price.materialCost)} · 工 ${num(r.price.opCost)}${r.price.surfaceCost > 0 ? ` · 外 ${num(r.price.surfaceCost)}` : ''}</div></td>
+        <td class="num"><b>¥${num(r.price.unit)}</b><div class="ov-files">整单 ¥${num(r.price.total)}</div>${r.price.includeTax ? `<div class="ov-files">未税 ¥${num(r.price.unitExclTax)}/件</div>` : ''}</td>
+        <td class="num">${Math.round(r.price.confidence * 100)}%${gapN ? `<div class="ov-files">待确认 ${gapN} 项</div>` : ''}${r.price.needsReview ? '<div class="ov-files">区间宽 · 复核</div>' : ''}</td>
         <td><button type="button" class="link-btn" data-part-id="${p.id}">查看明细 →</button></td>
       </tr>`;
     }
@@ -738,8 +854,8 @@ function renderOverview() {
     return `<tr data-part-id="${p.id}" tabindex="0" aria-label="查看零件 ${esc(p.name)} 的详情">
       <td class="num">${i + 1}</td>
       <td><div class="ov-name">${esc(p.name)}</div>${filesLine}</td>
-      <td>${geo === '—' ? '—' : geo}</td>
-      <td>—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td>
+      <td class="nowrap">${geo === '—' ? '—' : geo}</td>
+      <td class="nowrap">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td>
       <td class="num"><span class="st ${st}">${esc(why || '无法核价')}</span></td>
       <td><button type="button" class="link-btn" data-part-id="${p.id}">查看 →</button></td>
     </tr>`;
@@ -750,19 +866,19 @@ function renderOverview() {
     </div>
     <div class="tbl-wrap"><table class="tbl ov-tbl">
       <thead><tr>
-        <th class="num" style="width:36px">#</th>
-        <th>零件 / 文件</th><th style="width:74px">类型</th><th style="width:92px">材料</th>
-        <th class="num" style="width:68px">数量</th>
-        <th class="num" style="width:126px">单件（${anyTax ? '含税' : '未税'}）</th>
-        <th class="num" style="width:120px">整单（${anyTax ? '含税' : '未税'}）</th>
-        <th class="num" style="width:96px">置信度</th><th style="width:96px"></th>
+        <th class="num" style="width:34px">#</th>
+        <th>零件 / 文件</th><th style="width:56px">类型</th><th style="width:78px">材料</th>
+        <th class="num" style="width:48px">数量</th>
+        <th class="num" style="width:140px">单件成本</th>
+        <th class="num" style="width:140px">客户价 · 整单（${anyTax ? '含税' : '未税'}）</th>
+        <th class="num" style="width:92px">置信度</th><th style="width:96px"></th>
       </tr></thead>
       <tbody>${rows}</tbody>
       ${priced.length ? `<tfoot><tr>
         <td colspan="4" class="num">合计（${priced.length} 个可核价零件）</td>
         <td class="num">${int(totalQty)}</td>
         <td class="num">—</td>
-        <td class="num"><b>¥${num(totalAll)}</b>${totalExcl !== totalAll ? `<div class="ov-files">未税合计 ¥${num(totalExcl)}</div>` : ''}</td>
+        <td class="num"><b>¥${num(totalAll)}</b><div class="ov-files">成本合计 ¥${num(costAll)}${totalExcl !== totalAll ? ` · 未税 ¥${num(totalExcl)}` : ''}</div></td>
         <td class="num">最低 ${Math.round(minConf * 100)}%${gapTotal ? ` · 待确认 ${gapTotal}` : ''}</td>
         <td></td>
       </tr></tfoot>` : ''}
@@ -993,6 +1109,20 @@ function mountPreview(slot) {
   preview.cleanups = wirePreview(grid, part);
 }
 
+let pvRaf = 0, pvTimer = 0;
+/** 延迟一帧再挂 3D/PDF 预览：先让价格与明细完成首帧绘制，避免大模型/PDF 初始化抢主线程 */
+function schedulePreviewMount() {
+  if (pvRaf) cancelAnimationFrame(pvRaf);
+  clearTimeout(pvTimer);
+  pvRaf = requestAnimationFrame(() => {
+    pvRaf = 0;
+    pvTimer = setTimeout(() => {
+      const slot = document.querySelector('#result-body #preview-slot');
+      if (slot) mountPreview(slot); else destroyPreview();
+    }, 0);
+  });
+}
+
 function renderPartDetail(part) {
   const idx = state.parts.indexOf(part);
   const head = `<div class="detail-head">
@@ -1054,14 +1184,15 @@ function renderSummary(r, f, part) {
   badges.push(`<span class="badge">${esc(route.name || r.chosenRoute || '—')}</span>`);
   if (r.chosenRoute !== r.autoRoute) badges.push(`<span class="badge b-warn">手动指定路线（自动选优：${esc((r.routes || []).find((x) => x.key === r.autoRoute)?.name || r.autoRoute)}）</span>`);
   if (p.minApplied) badges.push(`<span class="badge b-warn">最低起订 ${int(state.rates.overhead.minOrder)} 元已生效</span>`);
-  if (p.smallBatch) badges.push(`<span class="badge">小批量加价 ${Math.round(state.rates.overhead.smallBatchMarkup * 100)}%</span>`);
-  if (p.discount !== 1) badges.push(`<span class="badge">批量折扣 ×${p.discount}</span>`);
+  if (p.needsReview) badges.push(`<span class="badge b-warn">成本区间宽 ${Math.round(p.widthPct)}% · 建议人工复核</span>`);
+  if (r.mode === 'cnc' && r.params && r.params.nearNet) badges.push(`<span class="badge">近净料毛坯（体积×${r.params.nearNetFactor || 1.3}）</span>`);
+  badges.push(`<span class="badge">客户系数 ×${num(p.customerFactor)}</span>`);
   const ovN = overrideCount(part);
   badges.push(ovN
     ? `<span class="badge b-custom">单独设参 ${ovN} 项</span>`
     : `<span class="badge b-soft">参数跟随默认</span>`);
 
-  const surfAmt = (r.surface || []).reduce((s, x) => s + x.amount, 0);
+  const surfAmt = Number(p.surfaceCost || 0);
   const featBits = [];
   if (f.holesSummary) featBits.push(esc(f.holesSummary));
   if (f.tapCount) featBits.push(`螺纹 ${f.tapCount} 孔`);
@@ -1075,10 +1206,10 @@ function renderSummary(r, f, part) {
   return `
   <div class="hero">
     <div class="hero-main">
-      <div class="hero-label">单件报价（${p.includeTax ? '含税' : '未税'}）</div>
+      <div class="hero-label">客户价 · 单件（${p.includeTax ? '含税' : '未税'}）</div>
       <div class="hero-price" data-price="${Number(p.unit)}"><span class="cur">¥</span><span class="pv">${num(p.unit)}</span></div>
-      <div class="hero-sub">整单 ${r.qty} 件 · 含税合计 <b>¥${num(p.totalInclTax)}</b> · 未税合计 ¥${num(p.totalExclTax)}</div>
-      <div class="hero-range">估算区间 ¥${num(p.low)} – ¥${num(p.high)}<small>（±${Math.round(p.uncertainty * 100)}%）</small></div>
+      <div class="hero-sub">单件成本 <b>¥${num(p.costUnit)}</b>（材 ${num(p.materialCost)} + 工 ${num(p.opCost)} + 外协 ${num(p.surfaceCost)} + 管理 ${num(p.management)}）· 整单 ${r.qty} 件含税合计 <b>¥${num(p.totalInclTax)}</b> · 未税 ¥${num(p.totalExclTax)}</div>
+      <div class="hero-range">成本参考区间 ¥${num(p.low)} – ¥${num(p.high)}<small>（基准残差 ±12% + 资料不确定度 ±${Math.round((p.uncertainty || 0) * 100)}% · 宽度 ${Math.round(p.widthPct)}%${p.needsReview ? '，建议人工复核' : ''}）</small></div>
       <div class="badges">${badges.join('')}</div>
     </div>
     <div class="conf">
@@ -1095,7 +1226,7 @@ function renderSummary(r, f, part) {
       ? `展开 ${int(f.sheet.flatArea)} mm² · 板厚 ${f.sheet.thickness || r.params.thickness || '?'} mm`
       : `体积 ${num(f.volume / 1000, 1)} cm³ · 表面积 ${int(f.area)} mm²`}</small></div>
     <div><label>精度要求</label><b>${esc(r.input.tolerance)} / ${esc(r.input.roughness)}</b><small>热处理：${esc(r.input.heat)}</small></div>
-    <div><label>表面处理</label><b>${r.input.surface.length ? esc(r.input.surface.join('、')) : '无'}</b><small>${surfAmt > 0 ? '¥' + num(surfAmt) + ' /件' : '未计费'}</small></div>
+    <div><label>表面处理 / 外协</label><b>${r.input.surface.length ? esc(r.input.surface.join('、')) : '无'}</b><small>${surfAmt > 0 ? '¥' + num(surfAmt) + ' /件（含最低收费摊销）' : '未计费'}</small></div>
     <div><label>识别特征</label><b>${featBits.join(' · ')}</b><small>${r.mode === 'sheet'
       ? (f.has3d ? (f.hasDxf ? '来自 3D + DXF' : '来自 3D 模型') : '来自 DXF 展开图')
       : `三角面 ${int(f.triCount)}${f.faceCount ? ' · B-Rep 面 ' + f.faceCount : ''}`}</small></div>
@@ -1133,55 +1264,60 @@ function renderPanels(r, f, part) {
         <thead><tr><th style="width:88px">类别</th><th style="width:190px">项目</th><th>计算说明</th><th class="num" style="width:110px">金额(元/件)</th></tr></thead>
         <tbody>${rows}</tbody>
         <tfoot>
+          <tr><td colspan="3" class="num">单件成本（材料 + 加工 + 外协 + 管理）</td><td class="num">${num(p.costUnit)}</td></tr>
           <tr><td colspan="3" class="num">单件未税</td><td class="num">${num(p.unitExclTax)}</td></tr>
-          <tr><td colspan="3" class="num">单件含税（13%）</td><td class="num"><b>${num(p.unitInclTax)}</b></td></tr>
+          <tr><td colspan="3" class="num">单件含税（${Math.round((p.taxRate || 0.13) * 100)}%）</td><td class="num"><b>${num(p.unitInclTax)}</b></td></tr>
           <tr><td colspan="3" class="num">整单 ${r.qty} 件 · 未税 / 含税</td><td class="num">${num(p.totalExclTax)} / <b>${num(p.totalInclTax)}</b></td></tr>
         </tfoot>
       </table></div>
-      ${p.minApplied ? `<div class="notes">已触达最低起订金额，单件价按整单金额 ÷ 数量折算。</div>` : ''}
+      <div class="notes">
+        ${p.minApplied ? '已触达最低起订金额，单件价按整单金额 ÷ 数量折算。 ' : ''}${p.needsReview ? `成本区间 ¥${num(p.low)} – ¥${num(p.high)} 宽度 ${Math.round(p.widthPct)}% > ${p.reviewWidthPct}%，建议人工复核。 ` : ''}管理费按加工费的 ${Math.round((state.rates.overhead.management || 0) * 100)}% 计；利润不计入成本，客户价 = 单件成本 × ${num(p.customerFactor)}。
+      </div>
     </div>`;
   }
 
   function panelOps() {
     const rows = (r.ops || []).map((o) => `<tr>
       <td class="num">${o.seq}</td>
-      <td>${esc(o.name)}${o.amortized ? ' <span class="badge b-small">摊</span>' : ''}</td>
+      <td>${esc(o.name)}${o.amortized ? ' <span class="badge b-small">摊</span>' : ''}${o.basis === 'formula' ? ' <span class="badge b-small">按量</span>' : ''}${o.external ? ' <span class="badge b-small">外协</span>' : ''}</td>
       <td>${esc(o.machine || '—')}</td>
+      <td class="num">${o.cut ? num(o.cut, 2) : '—'}</td>
+      <td class="num">${o.aux ? num(o.aux, 2) : '—'}</td>
       <td class="num">${o.min ? num(o.min, 2) : '—'}</td>
-      <td class="num">${o.rate ? num(o.rate, 1) : '—'}</td>
+      <td class="num">${o.rate ? num(o.rate, 1) : (o.basis === 'formula' ? '按量' : '—')}</td>
       <td class="num"><b>${num(o.cost)}</b></td>
       <td class="detail">${esc(o.note || '')}</td></tr>`).join('');
-    const opSum = (r.ops || []).reduce((s, o) => s + o.cost, 0);
     const matAmt = r.breakdown.find((b) => /材料/.test(b.group));
     return `<div class="tab-panel" data-panel="ops" ${show('ops')}>
       <div class="tbl-wrap"><table class="tbl">
-        <thead><tr><th style="width:42px">序</th><th style="width:170px">工序</th><th style="width:120px">设备</th><th class="num" style="width:70px">时间(min)</th><th class="num" style="width:76px">费率(元/h)</th><th class="num" style="width:88px">金额(元)</th><th>说明</th></tr></thead>
-        <tbody>${rows || '<tr><td colspan="7">无工序</td></tr>'}</tbody>
-        <tfoot><tr><td colspan="5" class="num">加工费合计</td><td class="num"><b>${num(opSum)}</b></td><td>材料 ${num(matAmt ? matAmt.amount : 0)} · 表面 ${num((r.surface || []).reduce((s, x) => s + x.amount, 0))}</td></tr></tfoot>
+        <thead><tr><th style="width:42px">序</th><th style="width:168px">工序</th><th style="width:112px">设备</th><th class="num" style="width:58px">切削</th><th class="num" style="width:58px">辅助</th><th class="num" style="width:58px">合计</th><th class="num" style="width:62px">费率</th><th class="num" style="width:80px">金额</th><th>说明</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="9">无工序</td></tr>'}</tbody>
+        <tfoot><tr><td colspan="7" class="num">加工费合计（工时×费率×校准 + 按量计价）</td><td class="num"><b>${num(r.price.opCost)}</b></td><td>材料 ${num(matAmt ? matAmt.amount : 0)} · 外协 ${num(r.price.surfaceCost)}</td></tr></tfoot>
       </table></div>
-      <div class="notes">标「摊」的是一次性费用（编程/装夹/调模/模具），已按数量 ${r.qty} 件摊销到单件；时间列为单件分摊后的时间。</div>
+      <div class="notes">时间单位 min（单件分摊后）。标「摊」为一次性费用（编程 / 装夹 / 调模 / 模具）按 ${r.qty} 件摊销；标「按量」为按面积 / 长度 / 冲次计价的工序（激光、折弯、冲压等），金额按公式计，不乘工时费率；「外协」按整批金额 ÷ 数量。切削 / 辅助时间均为 0 的外协行不计工时。</div>
     </div>`;
   }
 
   function panelRoutes() {
-    const rows = (r.routes || []).map((x) => `<tr class="${x.key === r.chosenRoute ? 'chosen' : ''}">
+    const rows = (r.routes || []).map((x) => `<tr class="${x.key === r.chosenRoute ? 'chosen' : ''}${x.applicable === false ? ' muted' : ''}">
       <td><b>${esc(x.name)}</b>
         ${x.key === r.chosenRoute ? ' <span class="badge b-ok">当前采用</span>' : ''}
-        ${x.key === r.autoRoute ? ' <span class="badge">自动选优</span>' : ''}</td>
-      <td class="num"><b>${num(x.unit)}</b></td>
-      <td class="num">${num(x.exclTax)}</td>
-      <td class="num">${num(x.opCost)}</td>
-      <td class="num">${num(x.materialCost)}</td>
-      <td class="detail">${esc(x.note || '')}</td>
-      <td>${x.key === r.chosenRoute ? '' : `<button type="button" class="btn primary small" data-route="${esc(x.key)}">采用此路线</button>`}</td>
+        ${x.key === r.autoRoute ? ' <span class="badge">自动选优</span>' : ''}
+        ${x.lowest && x.key !== r.autoRoute ? ' <span class="badge">最低价</span>' : ''}
+        ${x.applicable === false ? ' <span class="badge b-warn">不适用</span>' : ''}</td>
+      <td class="num">${x.applicable === false ? '—' : `<b>${num(x.costUnit)}</b>`}</td>
+      <td class="num">${x.applicable === false ? '—' : num(x.unitInclTax)}</td>
+      <td class="num">${x.applicable === false ? '—' : (x.base ? '基准' : `${x.deltaAbs > 0 ? '+' : ''}${num(x.deltaAbs)}（${x.deltaPct > 0 ? '+' : ''}${num(x.deltaPct, 1)}%）`)}</td>
+      <td class="detail">${esc(x.note || '')}${x.applicable === false && x.caveat ? `<br><span class="muted">${esc(x.caveat)}</span>` : ''}</td>
+      <td>${x.key === r.chosenRoute || x.applicable === false ? '' : `<button type="button" class="btn primary small" data-route="${esc(x.key)}">采用此路线</button>`}</td>
     </tr>`).join('');
     return `<div class="tab-panel" data-panel="routes" ${show('routes')}>
       <div class="tbl-wrap"><table class="tbl">
-        <thead><tr><th style="width:26%">工艺路线</th><th class="num">单件（${p.includeTax ? '含税' : '未税'}）</th><th class="num">单件未税</th><th class="num">加工费</th><th class="num">材料费</th><th>说明</th><th style="width:96px"></th></tr></thead>
+        <thead><tr><th style="width:26%">工艺路线</th><th class="num">单件成本</th><th class="num">客户价（含税）</th><th class="num">较基准</th><th>说明</th><th style="width:96px"></th></tr></thead>
         <tbody>${rows}</tbody>
       </table></div>
       <div class="notes">
-        默认自动选「单件最低」的路线；你也可以按产能/外协能力手动指定（只影响当前零件）。
+        ${esc(r.compareNote || '')}${r.routeNote ? ' ' + esc(r.routeNote) : ''} 默认：机加按「常规分工序」为基准，钣金按「单件成本最低」自动选；你也可以按产能 / 外协能力手动指定（只影响当前零件）。
         ${routeChoice ? `<button type="button" class="btn ghost small" data-route-reset="1">恢复自动选优</button>` : ''}
       </div>
     </div>`;
@@ -1190,18 +1326,18 @@ function renderPanels(r, f, part) {
   function panelTable() {
     const rows = (r.table || []).map((t) => `<tr class="${t.qty === r.qty ? 'chosen' : ''}">
       <td class="num">${int(t.qty)}</td>
-      <td class="num"><b>${num(t.unit)}</b></td>
-      <td class="num">${num(t.unit / (1 + state.rates.overhead.tax))}</td>
+      <td class="num">${num(t.costUnit)}</td>
+      <td class="num">${num(t.unitExclTax)}</td>
+      <td class="num"><b>${num(t.unitInclTax)}</b></td>
       <td class="num">${num(t.total)}</td>
-      <td class="num">${t.discount !== 1 ? '×' + t.discount : '—'}</td>
       <td>${t.minApplied ? '触最低起订' : ''}${t.qty === r.qty ? ' <span class="badge b-ok">当前</span>' : ''}</td>
     </tr>`).join('');
     return `<div class="tab-panel" data-panel="table" ${show('table')}>
       <div class="tbl-wrap"><table class="tbl">
-        <thead><tr><th class="num" style="width:90px">数量（件）</th><th class="num">单件含税</th><th class="num">单件未税</th><th class="num">整单含税</th><th class="num">批量折扣</th><th>备注</th></tr></thead>
+        <thead><tr><th class="num" style="width:90px">数量（件）</th><th class="num">单件成本</th><th class="num">单件未税</th><th class="num">单件含税</th><th class="num">整单含税</th><th>备注</th></tr></thead>
         <tbody>${rows}</tbody>
       </table></div>
-      <div class="notes">批量价按当前选定路线（${esc(routeName(r))}）与当前参数计算；一次性费用随数量摊薄，折扣档来自费率表 overhead.batchDiscount。</div>
+      <div class="notes">批量价按当前选定路线（${esc(routeName(r))}）与当前参数计算；一次性费用（编程 / 装夹 / 调模 / 模具）随数量摊薄；客户价 = 单件成本 × ${num(p.customerFactor)}，未税 ×（1 + ${Math.round((p.taxRate || 0.13) * 100)}%）。</div>
     </div>`;
   }
 
@@ -1231,7 +1367,11 @@ function renderPanels(r, f, part) {
     </div>`;
   }
 
-  return panelBreakdown() + panelOps() + panelRoutes() + panelTable() + panelAssume();
+  // 只构建当前 tab 的面板；其它 tab 先输出空壳，切 tab 时再由 switchTab 按需生成
+  const builders = { breakdown: panelBreakdown, ops: panelOps, routes: panelRoutes, table: panelTable, assume: panelAssume };
+  const cur = builders[state.tab] ? state.tab : 'breakdown';
+  const html = builders[cur]();
+  return TABS.map(([k]) => (k === cur ? html : `<div class="tab-panel" data-panel="${k}" hidden></div>`)).join('');
 }
 
 /* ================= 打印报价单 ================= */
@@ -1256,8 +1396,8 @@ function buildPrintHTML(part) {
       : '—');
   const { ts, quoteNo } = quoteMeta();
   const breakdownRows = r.breakdown.map((b) => `<tr><td>${esc(b.group)}</td><td>${esc(b.name)}</td><td class="d">${esc(b.detail || '')}</td><td class="n">${b.amount == null ? '—' : num(b.amount)}</td></tr>`).join('');
-  const opsRows = (r.ops || []).map((o) => `<tr><td class="n">${o.seq}</td><td>${esc(o.name)}</td><td>${esc(o.machine || '—')}</td><td class="n">${o.min ? num(o.min, 2) : '—'}</td><td class="n">${o.rate ? num(o.rate, 1) : '—'}</td><td class="n">${num(o.cost)}</td><td class="d">${esc(o.note || '')}</td></tr>`).join('');
-  const tableRows = (r.table || []).map((t) => `<tr><td class="n">${int(t.qty)}</td><td class="n">${num(t.unit)}</td><td class="n">${num(t.total)}</td><td class="n">${t.discount !== 1 ? '×' + t.discount : '—'}</td></tr>`).join('');
+  const opsRows = (r.ops || []).map((o) => `<tr><td class="n">${o.seq}</td><td>${esc(o.name)}${o.amortized ? '（摊）' : ''}${o.basis === 'formula' ? '（按量）' : ''}${o.external ? '（外协）' : ''}</td><td>${esc(o.machine || '—')}</td><td class="n">${o.cut ? num(o.cut, 2) : '—'}</td><td class="n">${o.aux ? num(o.aux, 2) : '—'}</td><td class="n">${o.min ? num(o.min, 2) : '—'}</td><td class="n">${o.rate ? num(o.rate, 1) : '—'}</td><td class="n">${num(o.cost)}</td><td class="d">${esc(o.note || '')}</td></tr>`).join('');
+  const tableRows = (r.table || []).map((t) => `<tr><td class="n">${int(t.qty)}</td><td class="n">${num(t.costUnit)}</td><td class="n">${num(t.unitExclTax)}</td><td class="n">${num(t.unitInclTax)}</td><td class="n">${num(t.total)}</td><td class="n">${t.minApplied ? '触最低起订' : ''}</td></tr>`).join('');
   return `
   <div class="pq">
     <div class="pq-head">
@@ -1271,23 +1411,25 @@ function buildPrintHTML(part) {
       <tr><th>零件 / 文件</th><td>${esc(part.name)}（${esc(part.files.map((x) => x.name).join('、') || '—')}）</td><th>材料</th><td>${esc(mat.name)}（${num(mat.price)} 元/kg）</td></tr>
       <tr><th>数量</th><td>${int(r.qty)} 件</td><th>工艺类型 / 路线</th><td>${r.mode === 'sheet' ? '钣金' : '机加工'} · ${esc(route.name || r.chosenRoute)}</td></tr>
       <tr><th>成品尺寸</th><td>${dims} mm</td><th>精度 / 表面</th><td>${esc(r.input.tolerance)} / ${esc(r.input.roughness)}${r.input.surface.length ? ' · ' + esc(r.input.surface.join('、')) : ''}</td></tr>
+      <tr><th>单件成本</th><td>¥ ${num(p.costUnit)}（材 ${num(p.materialCost)} + 工 ${num(p.opCost)} + 外协 ${num(p.surfaceCost)} + 管理 ${num(p.management)}）</td><th>客户系数</th><td>× ${num(p.customerFactor)}${p.needsReview ? '（区间宽 ' + Math.round(p.widthPct) + '%，建议复核）' : ''}</td></tr>
       <tr><th>单件报价（${p.includeTax ? '含税' : '未税'}）</th><td class="big">¥ ${num(p.unit)}</td><th>整单合计</th><td class="big">¥ ${num(p.total)}</td></tr>
-      <tr><th>估算区间</th><td>¥ ${num(p.low)} – ¥ ${num(p.high)}（±${Math.round(p.uncertainty * 100)}%）</td><th>置信度</th><td>${Math.round(p.confidence * 100)}%（待确认 ${(r.gaps || []).length} 项）</td></tr>
+      <tr><th>成本参考区间</th><td>¥ ${num(p.low)} – ¥ ${num(p.high)}（基准残差 ±12% + 资料不确定度，宽度 ${Math.round(p.widthPct)}%）</td><th>置信度</th><td>${Math.round(p.confidence * 100)}%（待确认 ${(r.gaps || []).length} 项）</td></tr>
     </table>
 
     <h2>成本明细（元/件）</h2>
     <table class="pq-tbl"><thead><tr><th>类别</th><th>项目</th><th>计算说明</th><th class="n">金额</th></tr></thead>
       <tbody>${breakdownRows}</tbody>
-      <tfoot><tr><td colspan="3" class="n">单件未税 / 单件含税</td><td class="n">${num(p.unitExclTax)} / ${num(p.unitInclTax)}</td></tr>
+      <tfoot><tr><td colspan="3" class="n">单件成本</td><td class="n">${num(p.costUnit)}</td></tr>
+      <tr><td colspan="3" class="n">单件未税 / 单件含税</td><td class="n">${num(p.unitExclTax)} / ${num(p.unitInclTax)}</td></tr>
       <tr><td colspan="3" class="n">整单未税 / 整单含税</td><td class="n">${num(p.totalExclTax)} / ${num(p.totalInclTax)}</td></tr></tfoot>
     </table>
 
     <h2>工序列表</h2>
-    <table class="pq-tbl"><thead><tr><th>序</th><th>工序</th><th>设备</th><th class="n">时间min</th><th class="n">费率元/h</th><th class="n">金额元</th><th>说明</th></tr></thead>
+    <table class="pq-tbl"><thead><tr><th>序</th><th>工序</th><th>设备</th><th class="n">切削</th><th class="n">辅助</th><th class="n">合计min</th><th class="n">费率元/h</th><th class="n">金额元</th><th>说明</th></tr></thead>
       <tbody>${opsRows}</tbody></table>
 
     <h2>批量价格</h2>
-    <table class="pq-tbl"><thead><tr><th class="n">数量</th><th class="n">单件（${p.includeTax ? '含税' : '未税'}）</th><th class="n">整单</th><th class="n">折扣</th></tr></thead>
+    <table class="pq-tbl"><thead><tr><th class="n">数量</th><th class="n">单件成本</th><th class="n">单件未税</th><th class="n">单件含税</th><th class="n">整单含税</th><th class="n">备注</th></tr></thead>
       <tbody>${tableRows}</tbody></table>
 
     <h2>计算假设与待确认项</h2>
@@ -1388,24 +1530,25 @@ function exportPartCSV(part) {
   rows.push(['零件', part.name, '文件', part.files.map((x) => x.name).join('、')]);
   rows.push(['材料', r.material.name, '单价(元/kg)', r.material.price, '来源', r.material.priceSource]);
   rows.push(['数量', r.qty, '工艺类型', r.mode === 'sheet' ? '钣金' : '机加工', '路线', routeName(r)]);
-  rows.push(['单件未税', r.price.unitExclTax, '单件含税', r.price.unitInclTax, '整单含税', r.price.totalInclTax]);
-  rows.push(['区间下限', r.price.low, '区间上限', r.price.high, '置信度', r.price.confidence]);
+  rows.push(['单件成本', r.price.costUnit, '客户系数', r.price.customerFactor, '单件未税', r.price.unitExclTax, '单件含税', r.price.unitInclTax, '整单含税', r.price.totalInclTax]);
+  rows.push(['成本区间下限', r.price.low, '成本区间上限', r.price.high, '区间宽度%', r.price.widthPct, '建议复核', r.price.needsReview ? '是' : '否', '置信度', r.price.confidence]);
+  rows.push(['最低起订生效', r.price.minApplied ? '是' : '否', '成本构成', `材料 ${r.price.materialCost} / 加工 ${r.price.opCost} / 外协 ${r.price.surfaceCost} / 管理 ${r.price.management}`]);
   rows.push([]);
   rows.push(['成本明细']);
   rows.push(['类别', '项目', '计算说明', '金额(元/件)']);
   for (const b of r.breakdown) rows.push([b.group, b.name, b.detail || '', b.amount == null ? '' : b.amount]);
   rows.push([]);
   rows.push(['工序列表']);
-  rows.push(['序', '工序', '设备', '时间(min)', '费率(元/h)', '金额(元/件)', '说明']);
-  for (const o of r.ops) rows.push([o.seq, o.name, o.machine || '', o.min || '', o.rate || '', o.cost, o.note || '']);
+  rows.push(['序', '工序', '设备', '切削(min)', '辅助(min)', '合计(min)', '费率(元/h)', '金额(元/件)', '计价方式', '说明']);
+  for (const o of r.ops) rows.push([o.seq, o.name, o.machine || '', o.cut ?? '', o.aux ?? '', o.min ?? '', o.rate ?? '', o.cost, o.external ? '外协' : o.basis === 'formula' ? '按量' : '工时', o.note || '']);
   rows.push([]);
   rows.push(['工艺路线对比']);
-  rows.push(['路线', '单件', '单件未税', '加工费', '材料费', '说明']);
-  for (const x of r.routes) rows.push([x.name, x.unit, x.exclTax, x.opCost, x.materialCost, x.note || '']);
+  rows.push(['路线', '单件成本', '客户价(含税)', '较基准(元)', '较基准(%)', '是否适用', '说明']);
+  for (const x of r.routes) rows.push([x.name, x.applicable === false ? '' : x.costUnit, x.applicable === false ? '' : x.unitInclTax, x.deltaAbs ?? '', x.deltaPct ?? '', x.applicable === false ? '不适用' : '适用', (x.note || '') + (x.applicable === false && x.caveat ? ' · ' + x.caveat : '')]);
   rows.push([]);
   rows.push(['批量价格']);
-  rows.push(['数量', '单件含税', '整单含税', '折扣']);
-  for (const t of r.table) rows.push([t.qty, t.unit, t.total, t.discount]);
+  rows.push(['数量', '单件成本', '单件未税', '单件含税', '整单含税', '备注']);
+  for (const t of r.table) rows.push([t.qty, t.costUnit, t.unitExclTax, t.unitInclTax, t.total, t.minApplied ? '触最低起订' : '']);
   rows.push([]);
   rows.push(['计算假设']);
   for (const x of (r.assumptions || [])) rows.push([x]);
@@ -1420,21 +1563,22 @@ function exportSummaryCSV() {
   if (!priced.length) { showToast('还没有可核价的零件', 'error'); return; }
   const rows = [];
   rows.push(['批量零件核价汇总', '生成时间', quoteMeta().ts]);
-  rows.push(['#', '零件', '文件', '类型', '路线', '材料', '材料单价(元/kg)', '数量', '单件未税', '单件含税', '整单未税', '整单含税', '置信度', '待确认项数', '状态']);
+  rows.push(['#', '零件', '文件', '类型', '路线', '材料', '材料单价(元/kg)', '数量', '单件成本', '单件未税', '单件含税', '整单未税', '整单含税', '置信度', '建议复核', '待确认项数', '状态']);
   state.parts.forEach((p, i) => {
     const r = p.result;
-    if (!r) { rows.push([i + 1, p.name, p.files.map((x) => x.name).join('、'), '', '', '', '', '', '', '', '', '', '', '', partBlockedReason(p) || '无法核价']); return; }
+    if (!r) { rows.push([i + 1, p.name, p.files.map((x) => x.name).join('、'), '', '', '', '', '', '', '', '', '', '', '', '', '', partBlockedReason(p) || '无法核价']); return; }
     rows.push([
       i + 1, p.name, p.files.map((x) => x.name).join('、'),
       r.mode === 'sheet' ? '钣金' : '机加工', routeName(r), r.material.name, r.material.price,
-      r.qty, r.price.unitExclTax, r.price.unitInclTax, r.price.totalExclTax, r.price.totalInclTax,
-      r.price.confidence, (r.gaps || []).length, '已核价',
+      r.qty, r.price.costUnit, r.price.unitExclTax, r.price.unitInclTax, r.price.totalExclTax, r.price.totalInclTax,
+      r.price.confidence, r.price.needsReview ? '是' : '否', (r.gaps || []).length, '已核价',
     ]);
   });
   const totalAll = priced.reduce((s, p) => s + p.result.price.total, 0);
   const totalExcl = priced.reduce((s, p) => s + p.result.price.totalExclTax, 0);
+  const totalCost = priced.reduce((s, p) => s + p.result.price.costTotal, 0);
   rows.push([]);
-  rows.push(['合计', `${priced.length} / ${state.parts.length} 个可核价零件`, '', '', '', '', '', priced.reduce((s, p) => s + p.result.qty, 0), '', '', totalExcl, totalAll]);
+  rows.push(['合计', `${priced.length} / ${state.parts.length} 个可核价零件`, '', '', '', '', '', priced.reduce((s, p) => s + p.result.qty, 0), totalCost, '', '', totalExcl, totalAll]);
   rows.push([]);
   rows.push(['待确认项汇总']);
   state.parts.forEach((p, i) => { if (p.result) for (const g of (p.result.gaps || [])) rows.push([`${i + 1}. ${p.name}`, g]); });
@@ -1625,7 +1769,7 @@ async function loadDemo() {
 }
 
 /* ================= 删除 ================= */
-function removeFile(fileId) {
+async function removeFile(fileId) {
   const idx = state.files.findIndex((f) => f.id === fileId);
   if (idx < 0) return;
   const item = state.files[idx];
@@ -1638,7 +1782,7 @@ function removeFile(fileId) {
       state.parts.splice(state.parts.indexOf(part), 1);
       if (state.activeId === part.id) state.activeId = null;
     } else {
-      derivePart(part);
+      await derivePart(part);
       recalcPart(part);
     }
   }
@@ -1659,7 +1803,7 @@ function selectPart(id) {
   if (changed) { state.tab = 'breakdown'; state.lastHero = null; state.pvChoice = null; }
   syncFormFromScope();
   renderResult();
-  renderPartList();
+  markPartCardsActive();
 }
 
 /** 清除当前零件的单独设置，回到全部默认参数 */
@@ -1670,12 +1814,12 @@ function resetScopeOverrides() {
   syncFormFromScope();
   recalcPart(p);
   renderResult();
-  renderPartList();
+  refreshPartCard(p);
   showToast(`已恢复「${p.name}」的默认参数`);
 }
 
 /** 重命名零件；若新名字与其他零件同名，则把当前零件的文件并入那个零件 */
-function renamePart(id) {
+async function renamePart(id) {
   const part = partById(id);
   if (!part) return;
   const input = window.prompt('修改零件名（会按新名字重新归组；若与其他零件同名，则自动合并到那个零件）：', part.name);
@@ -1691,7 +1835,8 @@ function renamePart(id) {
     state.parts.splice(state.parts.indexOf(part), 1);
     if (state.activeId === part.id) state.activeId = other.id;
     state.lastHero = null;
-    derivePart(other);
+    state.pvChoice = null;
+    await derivePart(other);
     recalcPart(other);
     syncFormFromScope();
     renderPartList(); updateParseStatus(); renderResult();
@@ -1780,14 +1925,14 @@ function bindEvents() {
     if (routeBtn) {
       const part = activePart(); if (!part) return;
       part.routeChoice = routeBtn.dataset.route;
-      recalcPart(part); renderResult(); renderPartList();
+      recalcPart(part); renderResult(); refreshPartCard(part);
       showToast('已切换工艺路线（仅当前零件）');
       return;
     }
     if (e.target.closest('[data-route-reset]')) {
       const part = activePart(); if (!part) return;
       part.routeChoice = null;
-      recalcPart(part); renderResult(); renderPartList();
+      recalcPart(part); renderResult(); refreshPartCard(part);
       return;
     }
 
@@ -1874,5 +2019,11 @@ function boot() {
   renderResult();
   initMarket();
 }
+/* 调试/自动化测试句柄（只读挂载，不参与页面逻辑） */
+window.__cncq = {
+  state, recalcAll, recalcFromForm, renderResult, renderPartList, selectPart, derivePart, recalcPart,
+  quoteWithRoutes, buildPreview, mountPreview, destroyPreview, preview, scheduleRecalc,
+};
+
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
 else boot();

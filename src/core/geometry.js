@@ -73,6 +73,7 @@ export function detectCylinders(positions, indices, opts = {}) {
   const normals = new Float32Array(triCount * 3);
   const areas = new Float32Array(triCount);
   const centroids = new Float32Array(triCount * 3);
+  const axFlags = new Uint8Array(triCount); // bit0/1/2：法向与 X/Y/Z 轴近似垂直（候选圆柱带）
   for (let t = 0; t < triCount; t++) {
     const ia = indices[t * 3] * 3, ib = indices[t * 3 + 1] * 3, ic = indices[t * 3 + 2] * 3;
     const ax = positions[ia], ay = positions[ia + 1], az = positions[ia + 2];
@@ -81,33 +82,80 @@ export function detectCylinders(positions, indices, opts = {}) {
     const ux = bx - ax, uy = by - ay, uz = bz - az;
     const vx = cx - ax, vy = cy - ay, vz = cz - az;
     const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
-    const len = Math.hypot(nx, ny, nz) || 1;
-    normals[t * 3] = nx / len; normals[t * 3 + 1] = ny / len; normals[t * 3 + 2] = nz / len;
-    areas[t] = len / 2;
-    centroids[t * 3] = (ax + bx + cx) / 3; centroids[t * 3 + 1] = (ay + by + cy) / 3; centroids[t * 3 + 2] = (az + bz + cz) / 3;
+    const len = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1;
+    const nnx = nx / len, nny = ny / len, nnz = nz / len;
+    const i3 = t * 3;
+    normals[i3] = nnx; normals[i3 + 1] = nny; normals[i3 + 2] = nnz;
+    const a = len / 2;
+    areas[t] = a;
+    centroids[i3] = (ax + bx + cx) / 3; centroids[i3 + 1] = (ay + by + cy) / 3; centroids[i3 + 2] = (az + bz + cz) / 3;
+    if (a >= 1e-9) {
+      let f = 0;
+      if (Math.abs(nnx) < 0.22) f |= 1;
+      if (Math.abs(nny) < 0.22) f |= 2;
+      if (Math.abs(nnz) < 0.22) f |= 4;
+      axFlags[t] = f;
+    }
   }
 
+  // 顶点量化：只为候选三角（至少一个轴向处于候选带）的顶点建立「规范 id」。
+  // 用开放寻址的数值表（Int32Array）替代字符串 Map，大网格（数十万三角面）快 3–4 倍。
+  const nPos = Math.floor(positions.length / 3);
+  const vcanon = new Int32Array(nPos).fill(-1);
+  const cap = 1 << Math.ceil(Math.log2(Math.max(16, nPos * 2)));
+  const mask = cap - 1;
+  const table = new Int32Array(cap).fill(-1);
+  const rep = new Int32Array(nPos).fill(-1);
+  let nCanon = 0;
+  const getCanon = (vi) => {
+    if (vi < 0 || vi >= nPos) return -1;
+    const c = vcanon[vi];
+    if (c >= 0) return c;
+    const p = vi * 3;
+    const x = Math.round(positions[p] * 100), y = Math.round(positions[p + 1] * 100), z = Math.round(positions[p + 2] * 100);
+    let h = (Math.imul(x, 73856093) ^ Math.imul(y, 19349663) ^ Math.imul(z, 83492791)) & mask;
+    for (;;) {
+      const id = table[h];
+      if (id < 0) {
+        table[h] = nCanon; rep[nCanon] = vi; vcanon[vi] = nCanon;
+        return nCanon++;
+      }
+      const rp = rep[id] * 3;
+      if (Math.round(positions[rp] * 100) === x && Math.round(positions[rp + 1] * 100) === y && Math.round(positions[rp + 2] * 100) === z) {
+        vcanon[vi] = id;
+        return id;
+      }
+      h = (h + 1) & mask;
+    }
+  };
+  for (let t = 0; t < triCount; t++) {
+    if (!axFlags[t]) continue;
+    const i3 = t * 3;
+    getCanon(indices[i3]); getCanon(indices[i3 + 1]); getCanon(indices[i3 + 2]);
+  }
+  const firstAt = new Int32Array(nCanon);
+  const seenStamp = new Int32Array(nCanon);
+  let stamp = 0;
+
   for (let axis = 0; axis < 3; axis++) {
+    const bit = 1 << axis;
     const a1 = (axis + 1) % 3, a2 = (axis + 2) % 3;
     const cand = [];
-    for (let t = 0; t < triCount; t++) {
-      if (areas[t] < 1e-9) continue;
-      if (Math.abs(normals[t * 3 + axis]) < 0.22) cand.push(t);
-    }
+    for (let t = 0; t < triCount; t++) if (axFlags[t] & bit) cand.push(t);
     if (cand.length < 4) continue;
-    // 并查集：按量化顶点连通
+    // 并查集：按规范顶点 id 连通
     const parent = new Int32Array(cand.length);
     for (let i = 0; i < parent.length; i++) parent[i] = i;
     const find = (x) => { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; };
     const union = (x, y) => { x = find(x); y = find(y); if (x !== y) parent[x] = y; };
-    const vmap = new Map();
+    firstAt.fill(-1);
     for (let ci = 0; ci < cand.length; ci++) {
       const t = cand[ci];
       for (let k = 0; k < 3; k++) {
-        const vi = indices[t * 3 + k] * 3;
-        const key = Math.round(positions[vi] * 100) + '|' + Math.round(positions[vi + 1] * 100) + '|' + Math.round(positions[vi + 2] * 100);
-        const prev = vmap.get(key);
-        if (prev === undefined) vmap.set(key, ci);
+        const cid = vcanon[indices[t * 3 + k]];
+        if (cid < 0) continue;
+        const prev = firstAt[cid];
+        if (prev < 0) firstAt[cid] = ci;
         else union(ci, prev);
       }
     }
@@ -120,17 +168,18 @@ export function detectCylinders(positions, indices, opts = {}) {
     }
     for (const tris of groups.values()) {
       if (tris.length < 4) continue;
-      // 去重顶点（投影）
-      const pts = new Map();
+      // 去重顶点（按规范 id，同一位置只取一次）
+      stamp++;
+      const P = [];
       for (const t of tris) {
         for (let k = 0; k < 3; k++) {
+          const cid = vcanon[indices[t * 3 + k]];
+          if (cid < 0 || seenStamp[cid] === stamp) continue;
+          seenStamp[cid] = stamp;
           const vi = indices[t * 3 + k] * 3;
-          const x = positions[vi], y = positions[vi + 1], z = positions[vi + 2];
-          const key = Math.round(x * 100) + '|' + Math.round(y * 100) + '|' + Math.round(z * 100);
-          if (!pts.has(key)) pts.set(key, [x, y, z]);
+          P.push([positions[vi], positions[vi + 1], positions[vi + 2]]);
         }
       }
-      const P = [...pts.values()];
       if (P.length < 4) continue;
       // 投影到 a1,a2 平面
       let su = 0, sv = 0, n = P.length;
@@ -168,7 +217,8 @@ export function detectCylinders(positions, indices, opts = {}) {
       // 半径离散度
       let rmin = Infinity, rmax = -Infinity, rsum = 0;
       for (const p of P) {
-        const rr = Math.hypot(p[a1] - cx, p[a2] - cy);
+        const du = p[a1] - cx, dv = p[a2] - cy;
+        const rr = Math.sqrt(du * du + dv * dv);
         if (rr < rmin) rmin = rr; if (rr > rmax) rmax = rr; rsum += rr;
       }
       const rAvg = rsum / P.length;

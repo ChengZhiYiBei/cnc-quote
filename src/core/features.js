@@ -15,7 +15,7 @@ function groupByKey(list, keyFn) {
   return [...m.values()];
 }
 
-export function analyzePart({ model, dxf, drawing, fileName = '' }) {
+export function analyzePart({ model, dxf, drawing, fileName = '', meshParts = null }) {
   const notes = [];
   const parts = [];
   let volume = 0, area = 0, triCount = 0, faceCount = 0;
@@ -24,10 +24,15 @@ export function analyzePart({ model, dxf, drawing, fileName = '' }) {
   let bbox = null;
 
   if (model && model.meshes && model.meshes.length) {
-    for (const m of model.meshes) {
+    for (let mi = 0; mi < model.meshes.length; mi++) {
+      const m = model.meshes[mi];
       let a;
-      try { a = analyzeMesh(m.positions, m.indices, { maxTris: 400000 }); }
-      catch (e) { notes.push('网格分析异常：' + e.message); continue; }
+      if (meshParts && meshParts[mi]) {
+        a = meshParts[mi]; // 后台 Worker 预计算的结果（结构同 analyzeMesh 返回）
+      } else {
+        try { a = analyzeMesh(m.positions, m.indices, { maxTris: 400000 }); }
+        catch (e) { notes.push('网格分析异常：' + e.message); continue; }
+      }
       parts.push(a);
       volume += a.volume; area += a.area; triCount += a.triCount;
       holesRaw.push(...a.holes);

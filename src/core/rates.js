@@ -6,14 +6,14 @@ export const DEFAULT_RATES = {
   meta: {
     title: 'CNC/钣金 行业示例费率表',
     region: '华东',
-    version: '2026.12',
+    version: '2027.01',
     note: '示例费率仅供参考，请按自有设备费率与历史报价校准',
   },
   machine: {
     cnc_mill:   { name: '加工中心 VMC',        rate: 85 },
     cnc_lathe:  { name: '数控车床',            rate: 65 },
-    manual_mill:{ name: '立式铣床/普铣',        rate: 45 },
-    manual_lathe:{ name: '普通车床',           rate: 45 },
+    manual_mill:{ name: '立式铣床/普铣',        rate: 52 },
+    manual_lathe:{ name: '普通车床',           rate: 50 },
     grinder:    { name: '平面磨床',            rate: 90 },
     wire_edm:   { name: '线切割',              rate: 70 },
     edm:        { name: '电火花',              rate: 90 },
@@ -23,17 +23,26 @@ export const DEFAULT_RATES = {
     bending:    { name: '数控折弯（按小时）',  rate: 60 },
     punch:      { name: '冲床',                rate: 45 },
     welder:     { name: '焊工（按小时）',      rate: 55 },
-    assembly:   { name: '钳工/组装（按小时）', rate: 45 },
-    inspection: { name: '检验（按小时）',      rate: 50 },
+    assembly:   { name: '钳工/组装（按小时）', rate: 40 },
+    inspection: { name: '检验（按小时）',      rate: 45 },
   },
   time: {
-    seeUpMin: 8,        // 首次装夹/找正（每工序）
+    seeUpMin: 8,        // 首次装夹/找正
     clampingMin: 3,     // 换面装夹
     programmingMin: 8,  // 编程（每单摊）
     programmingRate: 120,
+    faceAuxMin: 2,      // 铣六面 辅助（对刀/换刀/测量）
+    finishAuxMin: 2,    // 外形/内腔/精铣 辅助
+    drillAuxMinBase: 1.5, // 钻孔 辅助基础（定位/换刀）
+    drillAuxPerHole: 0.3, // 每孔 辅助
     deburrMinBase: 6,
     inspectMinBase: 5,
     sawMinBase: 2,
+    grindMinPerCm2: 0.12, // 平面磨削 单面 min/cm²
+    grindAuxMin: 1.2,     // 磨床 装夹/修砂轮/测量
+    packagingMinBase: 2,  // 清洗吹干包装
+    tapMinPerHole: 1,     // 攻丝 机时 min/孔（M3~M8，含换丝锥/退刀）
+    tapRate: 60,          // 攻丝 元/h
     finishDefaultRa: 'Ra3.2',
   },
   laser: {
@@ -46,11 +55,14 @@ export const DEFAULT_RATES = {
     minCharge: 15,
     // 按小时估算能力：切割速度参考 mm/min（板厚≤3mm 碳钢）
     speedMMPerMin: 5000,
+    loadAuxMin: 0.5,    // 上下料/对焦 辅助 min/件
   },
   bend: {
     perBend: 1.0,      // 元/刀（含取放）
     setupCharge: 12,   // 每单编程调试
     minCharge: 10,
+    bendMinPerBend: 0.4, // 折弯机时 min/刀
+    bendSetupMin: 3,     // 每单调模 min
   },
   punch: {
     // 冲床吨位阶梯：元/冲次
@@ -90,21 +102,16 @@ export const DEFAULT_RATES = {
     '热处理-氮化': { price: 5.0, unit: '元/kg' },
   },
   overhead: {
-    management: 0.15,   // 管理费（对材料+加工+外协）
-    profit: 0.10,       // 利润
-    tax: 0.13,          // 增值税
-    scrap: 0.05,        // 材料损耗
-    packaging: 3,       // 包装（元/件）
-    minOrder: 80,       // 最低起订金额
-    smallBatchMin: 5,   // ≤该数量按小批量
-    smallBatchMarkup: 0.08,
-    batchDiscount: [    // 批量折扣（按数量档，叠加于摊薄之后）
-      { qty: 1,   factor: 1.0 },
-      { qty: 10,  factor: 1.0 },
-      { qty: 50,  factor: 0.97 },
-      { qty: 100, factor: 0.95 },
-      { qty: 500, factor: 0.92 },
-    ],
+    management: 0.15,      // 管理费（只对加工费）
+    customerFactor: 1.30,  // 客户系数（成本 × 系数 = 客户价，利润不单独进成本）
+    calibration: 0.83,     // 定额校准系数（历史报价残差校准：工时定额 × 0.83）
+    outsourceMinOrder: 45, // 外协最低收费（元/单）
+    tax: 0.13,             // 增值税
+    scrap: 0.05,           // 材料损耗
+    packaging: 0,          // 包装/运费（元/件，0 = 不做单列）
+    minOrder: 80,          // 最低起订金额（未税客户价整单）
+    rangeHalf: 0.12,       // 成本区间基准半宽（历史定额残差 ±12%，再叠加资料不完整度 ±uncertainty）
+    reviewWidthPct: 45,    // 区间宽度超过此值 → 建议人工复核
   },
   sheet: {
     utilization: 0.8,   // 板材利用率
@@ -114,6 +121,9 @@ export const DEFAULT_RATES = {
   cnc: {
     blankMarginMM: 2,    // 毛坯单边余量
     clampingAccounts: 1,
+    nearNetThreshold: 3, // 方块料体积 > 零件体积 × 3 时改近净料
+    nearNetFactor: 1.3,  // 近净料体积 = 零件体积 × 1.3
+    finishAreaFactor: 0.25, // 需精加工的表面积占比
   },
 };
 

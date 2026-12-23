@@ -103,14 +103,25 @@ export function findMaterialByName(text) {
   return null;
 }
 
-/** 切削参数（按 mrr 分组）：单位 cm³/min、mm²/min、mm/min */
+/**
+ * 切削参数（按 mrr 分组）
+ *  - rough  : 粗加工体积去除率 cm³/min（Ø16 立铣刀侧铣/开槽，约 30% 机床效率）
+ *  - face   : 面铣有效去除率 mm²/min（Ø50 面铣刀：n=1000·Vc/(π·D)，vf=fz·z·n，×切宽 50 mm × 0.3 效率）
+ *  - feed   : 轮廓侧铣进给 mm/min（Ø16 立铣刀，粗加工侧吃刀量全刀宽）
+ *  - ap     : 粗加工轴向切深 mm（决定轮廓走刀层数）
+ *  - finish : 精加工有效去除率 mm²/min（Ø16/Ø12 立铣刀精铣）
+ *  - drill  : 钻孔进给 mm/min（Ø6 钻头，钢件 f≈0.1 mm/r × n≈800 r/min）
+ *  - turn   : 车削体积去除率 cm³/min
+ * 例：45 钢 Vc=150 m/min、D=50、z=6、fz=0.15 → n≈955 r/min、vf≈860 mm/min，
+ *     去除率 860×50≈4.3 万 mm²/min，取 0.3 效率 ≈ 13,800 mm²/min。
+ */
 export const MACHINING = {
-  steel:   { rough: 26, finish: 9000,  drill: 80,  turn: 45,   label: '钢' },
-  ss:      { rough: 15, finish: 5500,  drill: 45,  turn: 28,   label: '不锈钢' },
-  alu:     { rough: 55, finish: 20000, drill: 220, turn: 120,  label: '铝合金' },
-  copper:  { rough: 40, finish: 14000, drill: 150, turn: 90,   label: '铜' },
-  ti:      { rough: 9,  finish: 4000,  drill: 30,  turn: 18,   label: '钛合金' },
-  plastic: { rough: 80, finish: 30000, drill: 300, turn: 150,  label: '塑料' },
+  steel:   { rough: 26, face: 13800, feed: 480,  ap: 8,  finish: 9000,  drill: 80,  turn: 45,   label: '钢' },
+  ss:      { rough: 15, face: 5200,  feed: 260,  ap: 5,  finish: 5500,  drill: 45,  turn: 28,   label: '不锈钢' },
+  alu:     { rough: 55, face: 40000, feed: 1500, ap: 12, finish: 20000, drill: 220, turn: 120,  label: '铝合金' },
+  copper:  { rough: 40, face: 14000, feed: 700,  ap: 8,  finish: 14000, drill: 150, turn: 90,   label: '铜' },
+  ti:      { rough: 9,  face: 3000,  feed: 180,  ap: 3,  finish: 4000,  drill: 30,  turn: 18,   label: '钛合金' },
+  plastic: { rough: 80, face: 38000, feed: 1600, ap: 10, finish: 30000, drill: 300, turn: 150,  label: '塑料' },
 };
 
 /** 行情基准（与 materials.price 基准价同一时点：2026-12-22 收盘，元/吨） */
