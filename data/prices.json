@@ -1,122 +1,122 @@
 {
   "schema": "cnc-quote/prices@1",
-  "trade_date": "2026-12-25",
-  "updated_at": "2026-12-24T17:08:16.042Z",
+  "trade_date": "2026-12-26",
+  "updated_at": "2026-12-25T17:09:51.420Z",
   "sources": {
     "quote": "https://push2.eastmoney.com/api/qt/stock/get（secid=113.<代码>，沪铜/沪铝/…/沪银主连）",
     "crosscheck": "https://www.shfe.com.cn/data/tradedata/future/dailydata/kx<YYYYMMDD>.dat（上期所每日行情，主力=持仓量最大合约）"
   },
-  "shfe_date": "2026-12-24",
+  "shfe_date": "2026-12-25",
   "quotes": {
     "cu": {
       "name": "沪铜主连",
       "emCode": "cum",
       "emName": "沪铜主连",
-      "price": 91790,
-      "changePct": 0.49,
+      "price": 93590,
+      "changePct": 1.68,
       "check": {
         "source": "上期所官网日线",
-        "shfeDate": "2026-12-24",
+        "shfeDate": "2026-12-25",
         "shfeContract": "cu2702",
-        "shfeClose": 91870,
-        "diffPct": -0.09
+        "shfeClose": 92830,
+        "diffPct": 0.82
       }
     },
     "al": {
       "name": "沪铝主连",
       "emCode": "alm",
       "emName": "沪铝主连",
-      "price": 18405,
-      "changePct": -1.42,
+      "price": 18230,
+      "changePct": -0.55,
       "check": {
         "source": "上期所官网日线",
-        "shfeDate": "2026-12-24",
+        "shfeDate": "2026-12-25",
         "shfeContract": "al2702",
-        "shfeClose": 18545,
-        "diffPct": -0.75
+        "shfeClose": 18200,
+        "diffPct": 0.16
       }
     },
     "zn": {
       "name": "沪锌主连",
       "emCode": "znm",
       "emName": "沪锌主连",
-      "price": 24125,
-      "changePct": 0.75,
+      "price": 24065,
+      "changePct": -0.21,
       "check": {
         "source": "上期所官网日线",
-        "shfeDate": "2026-12-24",
+        "shfeDate": "2026-12-25",
         "shfeContract": "zn2702",
-        "shfeClose": 24005,
-        "diffPct": 0.5
+        "shfeClose": 24060,
+        "diffPct": 0.02
       }
     },
     "ni": {
       "name": "沪镍主连",
       "emCode": "nim",
       "emName": "沪镍主连",
-      "price": 113170,
-      "changePct": -0.02,
+      "price": 110810,
+      "changePct": -0.96,
       "check": {
         "source": "上期所官网日线",
-        "shfeDate": "2026-12-24",
+        "shfeDate": "2026-12-25",
         "shfeContract": "ni2702",
-        "shfeClose": 113140,
-        "diffPct": 0.03
+        "shfeClose": 110040,
+        "diffPct": 0.7
       }
     },
     "pb": {
       "name": "沪铅主连",
       "emCode": "pbm",
       "emName": "沪铅主连",
-      "price": 15535,
-      "changePct": 0.36,
+      "price": 15485,
+      "changePct": -0.39,
       "check": {
         "source": "上期所官网日线",
-        "shfeDate": "2026-12-24",
+        "shfeDate": "2026-12-25",
         "shfeContract": "pb2702",
-        "shfeClose": 15510,
-        "diffPct": 0.16
+        "shfeClose": 15480,
+        "diffPct": 0.03
       }
     },
     "sn": {
       "name": "沪锡主连",
       "emCode": "snm",
       "emName": "沪锡主连",
-      "price": 322130,
-      "changePct": 1.04,
+      "price": 316880,
+      "changePct": -1.03,
       "check": {
         "source": "上期所官网日线",
-        "shfeDate": "2026-12-24",
+        "shfeDate": "2026-12-25",
         "shfeContract": "sn2702",
-        "shfeClose": 321750,
-        "diffPct": 0.12
+        "shfeClose": 318460,
+        "diffPct": -0.5
       }
     },
     "ss": {
       "name": "不锈钢主连",
       "emCode": "ssm",
       "emName": "不锈钢主连",
-      "price": 13645,
-      "changePct": -0.11,
+      "price": 13540,
+      "changePct": -0.44,
       "check": {
         "source": "上期所官网日线",
-        "shfeDate": "2026-12-24",
+        "shfeDate": "2026-12-25",
         "shfeContract": "ss2702",
-        "shfeClose": 13635,
-        "diffPct": 0.07
+        "shfeClose": 13505,
+        "diffPct": 0.26
       }
     },
     "rebar": {
       "name": "螺纹钢主连",
       "emCode": "rbm",
       "emName": "螺纹钢主连",
-      "price": 2963,
-      "changePct": -0.4,
+      "price": 2978,
+      "changePct": 0.44,
       "check": {
         "source": "上期所官网日线",
-        "shfeDate": "2026-12-24",
+        "shfeDate": "2026-12-25",
         "shfeContract": "rb2705",
-        "shfeClose": 2958,
+        "shfeClose": 2973,
         "diffPct": 0.17
       }
     },
@@ -124,27 +124,27 @@
       "name": "热卷主连",
       "emCode": "hcm",
       "emName": "热卷主连",
-      "price": 3113,
-      "changePct": -0.48,
+      "price": 3127,
+      "changePct": 0.39,
       "check": {
         "source": "上期所官网日线",
-        "shfeDate": "2026-12-24",
+        "shfeDate": "2026-12-25",
         "shfeContract": "hc2705",
-        "shfeClose": 3115,
-        "diffPct": -0.06
+        "shfeClose": 3117,
+        "diffPct": 0.32
       }
     },
     "wr": {
       "name": "线材主连",
       "emCode": "wrm",
       "emName": "线材主连",
-      "price": 3275,
-      "changePct": -0.21,
+      "price": 3270,
+      "changePct": -0.7,
       "check": {
         "source": "上期所官网日线",
-        "shfeDate": "2026-12-24",
+        "shfeDate": "2026-12-25",
         "shfeContract": "wr2701",
-        "shfeClose": 3275,
+        "shfeClose": 3270,
         "diffPct": 0
       }
     },
@@ -152,28 +152,28 @@
       "name": "沪金主连",
       "emCode": "aum",
       "emName": "沪金主连",
-      "price": 783.16,
+      "price": 786.64,
       "changePct": 0.34,
       "check": {
         "source": "上期所官网日线",
-        "shfeDate": "2026-12-24",
+        "shfeDate": "2026-12-25",
         "shfeContract": "au2702",
-        "shfeClose": 788.42,
-        "diffPct": -0.67
+        "shfeClose": 781.72,
+        "diffPct": 0.63
       }
     },
     "ag": {
       "name": "沪银主连",
       "emCode": "agm",
       "emName": "沪银主连",
-      "price": 10178,
-      "changePct": 2.49,
+      "price": 10168,
+      "changePct": 0.31,
       "check": {
         "source": "上期所官网日线",
-        "shfeDate": "2026-12-24",
+        "shfeDate": "2026-12-25",
         "shfeContract": "ag2702",
-        "shfeClose": 10136,
-        "diffPct": 0.41
+        "shfeClose": 10035,
+        "diffPct": 1.33
       }
     }
   }
